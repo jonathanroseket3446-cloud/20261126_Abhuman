@@ -187,7 +187,7 @@ export default function ParameterPanel({
                 </span>
                 <InfoTooltip
                   title="Stage 1 探索模式 (--run_type)"
-                  meaning="决定 01_generate_combinations.py 在第一阶段如何生成初始回复突变体库，用于 AlphaFold3 建模并训练第二阶段的 MBE 多体展开代理模型。"
+                  meaning="决定第一阶段如何生成初始回复突变体库，用于 AlphaFold3 建模并训练第二阶段的 MBE 多体展开代理模型。"
                   method="• k_point_explore：穷举 1~max_k 阶单点/双点突变，为 MBE 提供最完整的能量加和与上位性基线。\n• single：仅做单点突变扫描。\n• combination：对所有候选位点做全组合笛卡尔展开（易爆炸）。\n• single_combination：仅针对用户指定的精选位点文件做组合。"
                   recommended="常规人源化项目强烈建议使用 k_point_explore（默认）；若仅验证少量人工指定位点，可选 single_combination。"
                   formula="--run_type k_point_explore | single | combination | single_combination"
@@ -216,7 +216,7 @@ export default function ParameterPanel({
                   method="• all：纳入全链所有 + 与 . 差异位点（不遗漏任何 FR 区或远端变构位点）。\n• both：仅纳入 Vernier 区及 CDR/Vernier 前后 ±3 aa 范围内的 + 与 . 位点。\n• dot / plus：仅在关键区内保留对应符号位点。"
                   recommended="默认推荐 all（最稳妥，且可确保您锁定的强制回复突变位点不会被过滤）；若差异位点超过 35 个且想压缩算力，可改用 both。"
                   formula="--mode all | both | dot | plus"
-                  note="若使用强制位点文件 (*_mutation_sites.txt)，请务必保持 all 以免关键位点在 Stage 1 被提前滤除。"
+                  note="若锁定了强制回复突变位点，请务必保持 all 以免关键位点在第一阶段被提前滤除。"
                 />
               </div>
               <select
@@ -272,7 +272,7 @@ export default function ParameterPanel({
               onChange={(v) => v !== null && onChange({ threads: v })}
               tooltip={{
                 title: '并行分析 CPU 线程数 (--threads)',
-                meaning: '分配给结构解析脚本（03 / 06 / 12）用于并行计算 CDR RMSD、DockQ 及 MBE 组合打分的 CPU 进程数。',
+                meaning: '分配给结构解析与组合评估模块的并行 CPU 线程数，用于加速 CDR RMSD、DockQ 及 MBE 组合打分。',
                 method: '线程数越高，数万级 MBE 组合打分与 CIF 结构对齐越快，但不可超过当前运行节点的物理核数。',
                 recommended: '建议值：32–64（默认 64，适配常见 64/128 核集群节点）；若在低配登录节点运行，建议降为 16–32。',
                 formula: '--threads 64',
@@ -307,7 +307,7 @@ export default function ParameterPanel({
         >
           <span className="text-[14px] font-bold text-slate-950 flex items-center gap-2">
             {openSections.stage2 ? <ChevronDown className="w-4 h-4 text-blue-600" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
-            02. Stage 2 — MBE Many-Body Expansion &amp; Pareto Recombination (Script 06)
+            02. Stage 2 — MBE Many-Body Expansion &amp; Pareto Recombination
           </span>
           <span className="text-xs font-mono font-medium text-slate-600 tabular-nums">
             VH≤{params.s2MaxVh} · VL≤{params.s2MaxVl} · K={params.s2MinMuts}–{params.s2MaxMuts}
@@ -327,7 +327,7 @@ export default function ParameterPanel({
                 tooltip={{
                   title: 'VH / VHH 链最大回复突变数 (--max_vh)',
                   meaning: '限制 Stage 2 重组生成的任意候选分子中，重链（或 VHH 单域链）最多允许引入的回复突变数量。',
-                  method: '06 脚本会过滤掉 VH 突变数超过此上限的组合。注意：必须大于等于您锁定的强制 VH 位点总数，否则所有组合会被清空！',
+                  method: '组合引擎会过滤掉 VH 突变数超过此上限的组合。注意：必须大于等于您锁定的强制 VH 位点总数，否则所有组合会被清空！',
                   recommended: '• VHH 纳米抗体建议值：9–12（默认 11，因单链需承担全部亲水性与框架支撑）。\n• VHVL 双链抗体建议值：5–8（默认 7，保证较高人源化率）。',
                   formula: '--max_vh (VHH默认 11 | VHVL默认 7)',
                 }}
@@ -389,8 +389,8 @@ export default function ParameterPanel({
                 onChange={(v) => v !== null && onChange({ s2MaxClinicalCandidates: v })}
                 tooltip={{
                   title: 'Stage 2 候选池规模 (--max_clinical_candidates)',
-                  meaning: '控制 06 脚本经 MBE 多体展开与高斯分桶后，最多导出多少个候选变体进入 Stage 2 评估表及下游精选。',
-                  method: '数值越大覆盖的多样性越广，后续 08 脚本的可选空间越大；但过高会增加 CSV 体积与筛选耗时。',
+                  meaning: '控制 MBE 多体展开与高斯分桶后，最多导出多少个候选变体进入评估池及下游精选。',
+                  method: '数值越大覆盖的多样性越广，后续精英筛选的可选空间越大；但过高会增加结果表体积与筛选耗时。',
                   recommended: '建议值：150000（默认，兼容大规模 MBE 探索）；常规中小型突变空间也可设为 20000–50000。',
                   formula: '--max_clinical_candidates 150000',
                 }}
@@ -405,7 +405,7 @@ export default function ParameterPanel({
                 tooltip={{
                   title: 'Stage 2 高斯甜蜜点中心 K (--sweet_spot_k)',
                   meaning: '指定高斯配额分配曲线的中心突变深度 K，决定 Stage 2 将最多配额倾斜给哪个突变数量区间。',
-                  method: '设为 -1 时，06 脚本会根据 Stage 1 帕累托拐点自动推算“最少突变换取最大 RMSD 改善”的甜蜜点 K；手动指定正整数则强制以该 K 为中心分配名额。',
+                  method: '设为 -1 时，系统会根据帕累托拐点自动推算“最少突变换取最大 RMSD 改善”的甜蜜点 K；手动指定正整数则强制以该 K 为中心分配名额。',
                   recommended: '强烈建议保持 -1（自动检测）；仅在您明确希望聚焦某特定突变数（例如 K=6）时再手动填写。',
                   formula: '--sweet_spot_k -1 (自动) 或 正整数',
                 }}
@@ -452,7 +452,7 @@ export default function ParameterPanel({
                 onChange={(v) => v !== null && onChange({ s2McLimit: v })}
                 tooltip={{
                   title: '防内存溢出蒙特卡洛阈值 (--mc_limit)',
-                  meaning: '当理论组合空间规模超过此阈值时，06 脚本自动从精确穷举切换为蒙特卡洛随机抽样，防止服务器内存溢出（OOM Kill）。',
+                  meaning: '当理论组合空间规模超过此阈值时，组合引擎自动从精确穷举切换为蒙特卡洛随机抽样，防止服务器内存溢出（OOM Kill）。',
                   method: '在 128GB 以上大内存节点上可适当调高；内存紧张时应适当调低。',
                   recommended: '建议值：15,000,000（默认，安全适配 64–256GB 内存节点）；若节点内存 ≤ 32GB 建议降至 5,000,000。',
                   formula: '--mc_limit 15000000',
@@ -483,7 +483,7 @@ export default function ParameterPanel({
                     <span>Disable N-glycosylation motif rejection (--disable_glyco_filter)</span>
                     <InfoTooltip
                       title="N-糖基化风险位点过滤 (--disable_glyco_filter)"
-                      meaning="默认情况下（未勾选），06 脚本会自动淘汰因突变新引入 N-X-S/T（X≠P）N-糖基化基序的变体，避免成药性与异质性风险。"
+                      meaning="默认情况下（未勾选），系统会自动淘汰因突变新引入 N-X-S/T（X≠P）N-糖基化基序的变体，避免成药性与异质性风险。"
                       method="勾选此项将关闭该过滤规则，允许含潜在 N-糖基化位点的候选序列保留。"
                       recommended="强烈建议保持【不勾选】（开启过滤）；仅当母本 CDR 本身含天然糖基化位点且不可移除时，才考虑勾选关闭。"
                       formula="--disable_glyco_filter"
@@ -609,7 +609,7 @@ export default function ParameterPanel({
         >
           <span className="text-[14px] font-bold text-slate-950 flex items-center gap-2">
             {openSections.stage3 ? <ChevronDown className="w-4 h-4 text-blue-600" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
-            03. Stage 3 — Elite Selection &amp; High-Precision AF3 Polish (Script 08 + MSA)
+            03. Stage 3 — Elite Selection &amp; High-Precision AF3 Polish
           </span>
           <span className="text-xs font-mono font-medium text-slate-600 tabular-nums">
             MSA={params.s3MsaStrategy} · top_n={params.s3TopN}
@@ -626,7 +626,7 @@ export default function ParameterPanel({
                 <InfoTooltip
                   title="Stage 3 AF3 多序列比对策略 (S3_MSA_STRATEGY)"
                   meaning="决定进入 Stage 3 精修的精英分子是重新独立搜索完整 CPU MSA，还是直接复用 Stage 2 劫持的基线 MSA。"
-                  method="• fresh：为每个精英分子单独提交真实的 CPU MSA 搜索，再进入 AF3 GPU 精修，构象还原精度最高，但 CPU 排队耗时较长。\n• shared：通过 08b 脚本硬链接复用基线 MSA，跳过 CPU 搜索直接进 GPU 折叠，速度提升数倍至十倍。"
+                  method="• fresh：为每个精英分子单独提交真实的 CPU MSA 搜索，再进入 AF3 GPU 精修，构象还原精度最高，但 CPU 排队耗时较长。\n• shared：通过硬链接复用基线 MSA，跳过 CPU 搜索直接进 GPU 折叠，速度提升数倍至十倍。"
                   recommended="• 最终临床申报 / 重点靶点（top_n ≤ 500）：推荐 fresh（最高精度）。\n• 大批量高通量筛选 / top_n = 1000 或集群 CPU 队列拥堵时：推荐 shared（速度极快，框架突变差异微小时精度几乎一致）。"
                   formula='S3_MSA_STRATEGY="fresh" | "shared"'
                 />
@@ -661,7 +661,7 @@ export default function ParameterPanel({
                   onChange={(v) => v !== null && onChange({ s3TopN: v })}
                   tooltip={{
                     title: 'Stage 3 精英分子配额 (--top_n)',
-                    meaning: '08_elite_selector.py 从 Stage 2 中挑出多少个精英分子进入 Stage 3 高精度 AF3 折叠与 Stage 4 全套成药性/免疫原性评估。',
+                    meaning: '从重组候选池中挑出多少个精英分子进入高精度 AF3 折叠与全套成药性/免疫原性评估。',
                     method: '直接线性决定 Stage 3 GPU 算力消耗和 Stage 4 NetMHCIIpan 运行时间。',
                     recommended: '• 快速验证 / 紧急交付：300。\n• 常规推荐平衡档：500。\n• 深度全覆盖（默认）：1000（配合 shared MSA 效率极高）。',
                     formula: '--top_n 1000',
@@ -693,8 +693,8 @@ export default function ParameterPanel({
                 onChange={(v) => v !== null && onChange({ s3SweetSpotK: v })}
                 tooltip={{
                   title: 'Stage 3 精英抽样中心 K (--sweet_spot_k)',
-                  meaning: '08 脚本在各突变深度 K 之间分配精英配额的高斯中心点。',
-                  method: '设为 -1 时自动沿用 Stage 2 帕累托曲线拐点；手动填写具体数字可强制向该突变数集中抽样。',
+                  meaning: '在各突变深度 K 之间分配精英配额的高斯中心点。',
+                  method: '设为 -1 时自动沿用帕累托曲线拐点；手动填写具体数字可强制向该突变数集中抽样。',
                   recommended: '建议值：-1（自动，最省心）；若已知目标突变数为 K=5，可手动指定 5。',
                   formula: '--sweet_spot_k -1',
                 }}
@@ -709,7 +709,7 @@ export default function ParameterPanel({
                 onChange={(v) => v !== null && onChange({ s3GaussianSigma: v })}
                 tooltip={{
                   title: 'Stage 3 抽样高斯宽度 (--gaussian_sigma)',
-                  meaning: '控制 08 脚本按 K 桶抽取精英分子的离散程度。',
+                  meaning: '控制按 K 桶抽取精英分子的离散程度。',
                   recommended: '建议值：2.0（默认）；数值越小越聚焦中心 K，越大越均匀覆盖高/低突变数。',
                   formula: '--gaussian_sigma 2.0',
                 }}
@@ -759,7 +759,7 @@ export default function ParameterPanel({
                 </span>
                 <InfoTooltip
                   title="ProGen2 蛋白语言模型权重 (--model)"
-                  meaning="远程服务器上本地部署的 ProGen2 模型目录路径，供 14_stage4a_progen2.py 计算序列困惑度（Perplexity，越低越接近天然抗体分布）。"
+                  meaning="远程服务器上本地部署的 ProGen2 模型目录路径，用于计算序列困惑度（Perplexity，越低越接近天然抗体分布）。"
                   recommended="默认保持集群预置路径（progen2-medium 兼具显存友好度与高精度）；无需改动除非更换模型版本。"
                   formula="--model /share/.../progen2-medium"
                 />
@@ -802,7 +802,7 @@ export default function ParameterPanel({
               onChange={(v) => v !== null && onChange({ s4AdaWorkers: v })}
               tooltip={{
                 title: 'NetMHCIIpan 并发进程数 (--workers)',
-                meaning: '15_stage4b_netmhciipan.py 评估 MHC-II HLA-DRB1 表位结合与预测临床 ADA 风险时的并发进程数。',
+                meaning: '评估 MHC-II HLA-DRB1 表位结合与预测临床 ADA 风险时的并发进程数。',
                 method: '每个 worker 会频繁读写临时文件，过高并发可能导致 NFS 共享磁盘 I/O 阻塞。',
                 recommended: '建议值：12–20（默认 15，兼顾吞吐量与磁盘稳定性）；若遇 I/O 报错请降为 8–10。',
                 formula: '--workers 15',
@@ -821,7 +821,7 @@ export default function ParameterPanel({
         >
           <span className="text-[14px] font-bold text-slate-950 flex items-center gap-2">
             {openSections.stage5 ? <ChevronDown className="w-4 h-4 text-blue-600" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
-            05. Stage 5 — Dreamteam Selection &amp; Word Deliverable (Scripts 17 / 18)
+            05. Stage 5 — Finalist Selection &amp; Word Deliverable
           </span>
           <span className="text-xs font-mono font-medium text-slate-600 tabular-nums">
             top_k={params.s5TopK} · σ={params.s5GaussianSigma}
@@ -840,8 +840,8 @@ export default function ParameterPanel({
                 onChange={(v) => v !== null && onChange({ s5TopK: v })}
                 tooltip={{
                   title: '终选湿实验名单数量 (--top_k)',
-                  meaning: '17_final_candidates_selector.py 最终选入 _top_dreamteam_report.csv、基因合成 FASTA 以及 Word 结题报告的优胜变体数量。',
-                  method: '支持后续在 Analytics 看板中对 _top_dreamteam_report.csv 二次勾选删减，并一键重跑 18 脚本生成精简版 Word 报告。',
+                  meaning: '最终选入终选汇总表、基因合成 FASTA 以及 Word 结题报告的优胜变体数量。',
+                  method: '支持后续在 Analytics 看板中对终选名单二次勾选删减，并一键重新生成精简版 Word 报告。',
                   recommended: '• 直接湿实验表达：20–30。\n• 预留人工复核删减空间（推荐）：50–100。\n• 保留全量用于深度分析：1000。',
                   formula: '--top_k 20 | 50 | 100 | 1000',
                 }}
@@ -872,7 +872,7 @@ export default function ParameterPanel({
               onChange={(v) => v !== null && onChange({ s5SweetSpotK: v })}
               tooltip={{
                 title: 'Stage 5 终选中心 K (--sweet_spot_k)',
-                meaning: '17 脚本瀑布式多通道选优时的目标突变深度中心。',
+                meaning: '瀑布式多通道终选时的目标突变深度中心。',
                 method: '设为 -1 时根据结构、免疫原性与人源化综合帕累托前沿自动确定最佳突变数。',
                 recommended: '建议值：-1（自动识别最佳甜蜜点）；如需在 Word 报告中强制突出某一突变数档位，可指定具体整数。',
                 formula: '--sweet_spot_k -1',

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BookOpen,
   CheckCircle2,
   Dna,
   FileCode2,
@@ -43,6 +44,7 @@ import {
 } from '../utils/parser';
 import { APP_VERSION } from '../utils/version';
 import AlignmentInspector from './AlignmentInspector';
+import type { HelpSectionId } from './HelpPage';
 import InfoTooltip from './InfoTooltip';
 import ParameterPanel from './ParameterPanel';
 import heroBannerImg from '../assets/images/antibody_glacier_ribbon_1795657453270.jpg';
@@ -58,6 +60,7 @@ interface PipelineSubmitProps {
   onUpdateVhvlPreset: (next: TargetPipelineParams) => void;
   onSubmitted: (batchId: string) => void;
   onGoToSettings: () => void;
+  onOpenHelp?: (section: HelpSectionId) => void;
 }
 
 function defaultBatchId(): string {
@@ -80,6 +83,7 @@ export default function PipelineSubmit({
   onUpdateVhvlPreset,
   onSubmitted,
   onGoToSettings,
+  onOpenHelp,
 }: PipelineSubmitProps) {
   const [batchId, setBatchId] = useState<string>(defaultBatchId);
   const [targets, setTargets] = useState<TargetDraft[]>([]);
@@ -477,10 +481,10 @@ export default function PipelineSubmit({
         <div className="relative z-10 p-6 sm:p-7 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="max-w-2xl space-y-1.5">
-              <p className="text-xs font-mono tracking-[0.14em] bg-gradient-to-r from-blue-700 to-cyan-600 bg-clip-text text-transparent font-bold">
+              <p className="studio-kicker">
                 AbHumanize Studio · {APP_VERSION} · Slurm HPC Workbench
               </p>
-              <h1 className="text-2xl sm:text-[30px] font-extrabold tracking-tight text-slate-950 leading-tight text-balance">
+              <h1 className="studio-page-title text-2xl sm:text-[30px] leading-tight text-balance">
                 Antibody Humanization Pipeline
               </h1>
               <p className="text-[13.5px] sm:text-sm text-slate-700 leading-relaxed">
@@ -490,7 +494,19 @@ export default function PipelineSubmit({
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {onOpenHelp && (
+                <button
+                  type="button"
+                  onClick={() => onOpenHelp('quickstart')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold text-slate-700 bg-white/95 border border-slate-300/90 hover:border-blue-400 hover:text-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
+                  title="Open Pipeline & CDR Reference Guide"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+                  Guide
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowGlobalPresets((v) => !v)}
@@ -527,7 +543,7 @@ export default function PipelineSubmit({
                   <InfoTooltip
                     title="批次名称 (Batch ID)"
                     meaning="用于在远程 HPC 集群上创建独立的批次隔离沙盒目录，避免多轮实验互相覆盖。"
-                    method="提交后系统将在 <remoteBasePath>/jobs/<BatchID> 下自动生成 Targets/、Mutation/、batch_run_all.sh 及每个靶点独立的 pipeline.env。"
+                    method="提交后系统将在远程工作空间为当前批次自动创建独立沙盒目录与各靶点专属运行配置，互不干扰。"
                     recommended="建议保留默认时间戳命名，或附加项目代号（仅限字母、数字、下划线、点或短横线）。"
                     example="ab_humanize_20261125_PD1_VHH"
                   />
@@ -548,7 +564,7 @@ export default function PipelineSubmit({
                   <InfoTooltip
                     title="严格顺序批调度模式 (Sequential)"
                     meaning="批次内所有勾选靶点按队列优先级从 #1 到末尾严格串行执行，杜绝多靶点同时抢占 Slurm GPU 卡与共享存储 I/O。"
-                    method="远程主控脚本 batch_run_all.sh 完整跑完靶点 #1 的 5 个阶段后，静默冷却指定秒数，再自动启动靶点 #2。"
+                    method="远程顺序调度器完整跑完靶点 #1 的 5 个阶段后，静默冷却指定秒数，再自动启动靶点 #2。"
                     recommended="可通过队列中的上下箭头调整执行顺序，把最紧急的靶点排在 #1。"
                   />
                 </span>
@@ -615,7 +631,7 @@ export default function PipelineSubmit({
           {presetTab === 'VHH' ? (
             <ParameterPanel
               title="VHH Single-Domain Default Pipeline Parameters"
-              subtitle="Mirrors run_ultimate_pipeline_full_VHH.sh defaults (max_vh=11, max_vl=1, min_muts=3, max_muts=11)"
+              subtitle="Default VHH single-domain screening bounds (max_vh=11, max_vl=1, min_muts=3, max_muts=11)"
               params={vhhPreset}
               isVhh={true}
               onChange={(patch) => onUpdateVhhPreset({ ...vhhPreset, ...patch })}
@@ -629,7 +645,7 @@ export default function PipelineSubmit({
           ) : (
             <ParameterPanel
               title="VHVL Dual-Chain Default Pipeline Parameters"
-              subtitle="Mirrors run_ultimate_pipeline_full_VHVL.sh defaults (max_vh=7, max_vl=7, min_muts=1, max_muts=12)"
+              subtitle="Default VHVL dual-chain screening bounds (max_vh=7, max_vl=7, min_muts=1, max_muts=12)"
               params={vhvlPreset}
               isVhh={false}
               onChange={(patch) => onUpdateVhvlPreset({ ...vhvlPreset, ...patch })}
@@ -756,7 +772,7 @@ export default function PipelineSubmit({
                   </span>
                   <InfoTooltip
                     title="顺序执行队列与优先级"
-                    meaning="已勾选的靶点将严格按照从上到下（#1 → #N）的顺序由远程 batch_run_all.sh 逐个执行。"
+                    meaning="已勾选的靶点将严格按照从上到下（#1 → #N）的顺序在远程队列中逐个串行执行。"
                     method="点击任意行即可在下方全宽工作区检视序列对齐与参数；右侧 ↑ / ↓ 按钮可调整执行先后顺序。"
                     recommended="建议把最急需交付结果或体积较小的靶点排在最前面。"
                   />
@@ -952,7 +968,7 @@ export default function PipelineSubmit({
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-semibold text-slate-800 bg-white border border-slate-300 hover:border-blue-400 hover:text-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <FileCode2 className="w-4 h-4 text-blue-600" />
-                      Preview pipeline.env
+                      Preview Config
                     </button>
                   </div>
 
@@ -984,8 +1000,14 @@ export default function PipelineSubmit({
                       </p>
                     </div>
                     <div className="px-4 py-2.5">
-                      <p className="text-[11px] font-semibold text-slate-600">
+                      <p className="text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1">
                         Est. S1 Compute
+                        <InfoTooltip
+                          title="Stage 1 预估 AF3 JSON 算力量"
+                          meaning="根据当前靶点的候选差异位点数、s1RunType、max_k 与 mode 预估第一阶段生成的 AlphaFold3 折叠任务总数。"
+                          recommended="常规 max_k=1 约 15–45 个任务，数分钟内完成；若超过 300 建议缩小 mode 或保持 max_k=1。"
+                          size={12}
+                        />
                       </p>
                       <p className="text-sm font-mono font-bold text-slate-950 mt-0.5 tabular-nums">
                         {selectedMeta.estS1.toLocaleString()}{' '}
@@ -993,8 +1015,13 @@ export default function PipelineSubmit({
                       </p>
                     </div>
                     <div className="px-4 py-2.5">
-                      <p className="text-[11px] font-semibold text-slate-600">
+                      <p className="text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1">
                         Preflight Gate
+                        <InfoTooltip
+                          title="提交前 6 项防坑体检门禁"
+                          meaning="自动校验比对格式、链长、Slurm ID、强制位点坐标、Stage 2 突变边界与算力规模。存在红色 Blocking 项时禁止提交，可在 Preflight Checks 标签一键修复。"
+                          size={12}
+                        />
                       </p>
                       <p className="text-sm font-mono font-bold mt-0.5 tabular-nums">
                         {selectedMeta.errorCount > 0 ? (
@@ -1092,13 +1119,13 @@ export default function PipelineSubmit({
                         <div className="space-y-2">
                           <div className="flex items-center justify-between">
                             <div className="flex items-center gap-1.5">
-                              <span className="text-[13px] font-bold text-slate-900 font-mono">
-                                Mutation/{selectedTarget.prefix}_mutation_sites.txt
+                              <span className="text-[13px] font-bold text-slate-900">
+                                Mandatory Back-Mutation Sites
                               </span>
                               <InfoTooltip
-                                title="强制回复突变位点 (*_mutation_sites.txt)"
-                                meaning="硬锁定必须在 Stage 2 重组中强制回复为母本氨基酸的关键框架 / Vernier 位点，防止重要支撑位点被丢失。"
-                                method="在上方序列视图中点击高亮残基，或直接在此文本框按行输入，提交时将自动写入远程 Mutation/<prefix>_mutation_sites.txt，供 06 脚本和 17/18 报告脚本调用。"
+                                title="强制回复突变位点"
+                                meaning="硬锁定必须在重组阶段强制回复为母本氨基酸的关键框架 / Vernier 位点，防止重要支撑位点被丢失。"
+                                method="在上方序列视图中点击高亮残基，或直接在此文本框按行输入，提交时将自动同步至该靶点的强制突变配置中（详细命名规则见 Help 帮助中心）。"
                                 recommended="通常仅锁定已知对 CDR 构象至关重要的 1–4 个核心 Vernier 位点；过多锁定会降低人源化率且要求提高 Stage 2 的 max_vh / min_muts。"
                                 example={'VHH:F27E\nVHH:A93T（双链可写 VH:R72V / VL:Y36F）'}
                               />
@@ -1143,7 +1170,7 @@ export default function PipelineSubmit({
                         {selectedMeta.effectiveParams.s1RunType === 'single_combination' ? (
                           <div className="space-y-2">
                             <span className="text-[13px] font-bold text-slate-900">
-                              Stage 1 Curated Sites File (stage1_selected_sites.txt)
+                              Curated Site List (Single-Combination Mode)
                             </span>
                             <textarea
                               rows={4}
@@ -1163,11 +1190,8 @@ export default function PipelineSubmit({
                             <p className="font-bold text-slate-900">Two-Way Residue Synchronization</p>
                             <p className="leading-relaxed">
                               Clicking highlighted back-mutation residues in the sequence viewer above or editing the
-                              box on the left stays synchronized and automatically uploads to remote{' '}
-                              <code className="font-mono font-semibold text-slate-900">
-                                Mutation/{selectedTarget.prefix}_mutation_sites.txt
-                              </code>{' '}
-                              for Stage 2 (<code className="font-mono font-semibold">06</code>) and Stage 5 (<code className="font-mono font-semibold">17/18</code>).
+                              box on the left stays synchronized and automatically applies these mandatory sites across
+                              recombination and final report generation.
                             </p>
                           </div>
                         )}
@@ -1283,11 +1307,11 @@ export default function PipelineSubmit({
           <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full overflow-hidden shadow-xl">
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900 font-mono">
-                  {selectedTarget.prefix}/pipeline.env Preview
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Target Run Configuration · {selectedTarget.prefix}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Sourced automatically by the unified remote pipeline wrapper when executing this target.
+                  Generated automatically for this target when submitting the batch to HPC.
                 </p>
               </div>
               <button

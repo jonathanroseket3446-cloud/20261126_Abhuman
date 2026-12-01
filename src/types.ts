@@ -169,6 +169,7 @@ export interface BackMutationSite {
   pos: number; // 1-based residue number matching PDB & sequence
   humAA: string;
   mutAA: string;
+  parentalAA?: string;
   label: string; // e.g., A97L
   fullLabel: string; // e.g., VH:A97L
 }
@@ -205,12 +206,16 @@ export interface CandidateRow {
   VL_Glyco_Count: number | null;
   VL_Glyco_Sites: string;
 
-  // AF3 Structural Fidelity (Cols 25-29)
+  // Stage 3 Authoritative AF3 Structural Fidelity (AF3_* columns only)
   AF3_DockQ: number | null;
   AF3_total_CDR_RMSD: number | null;
+  AF3_total_CDR_CA_RMSD: number | null;
   AF3_pLDDT: number | null;
   AF3_pTM: number | null;
   AF3_ipTM: number | null;
+  AF3_iRMSD: number | null;
+  AF3_LRMSD: number | null;
+  AF3_fnat: number | null;
 
   // ProGen2 Language Model Naturalness (Cols 30-32)
   ProGen2_VH_PPL: number | null;
@@ -238,7 +243,7 @@ export interface CandidateRow {
   OASis_Percentile: number | null; // 0-100%
   OASis_Identity: number | null; // 0-100%
 
-  // 6 Sub-CDR RMSDs (All-Atom & C-alpha)
+  // Stage 3 6 Sub-CDR RMSDs (AF3_* All-Atom & C-alpha only)
   AF3_VH_CDR1_RMSD: number | null;
   AF3_VH_CDR2_RMSD: number | null;
   AF3_VH_CDR3_RMSD: number | null;
@@ -252,11 +257,9 @@ export interface CandidateRow {
   AF3_VL_CDR2_CA_RMSD: number | null;
   AF3_VL_CDR3_CA_RMSD: number | null;
 
-  // PDB reference paths from CSV
+  // Stage 3 AF3 PDB reference paths from CSV
   AF3_template?: string;
   AF3_predict?: string;
-  template?: string;
-  predict?: string;
 
   isBaseline: boolean;
   baselineType?: 'Parental_Murine' | 'Humanized_Original';
@@ -276,7 +279,7 @@ export interface DocxRun {
 export interface DocxParagraphBlock {
   type: 'paragraph';
   id?: string;
-  headingLevel?: 1 | 2 | 3;
+  headingLevel?: 0 | 1 | 2 | 3 | 4;
   align?: 'left' | 'center' | 'right';
   isCodeLike?: boolean;
   runs: DocxRun[];
@@ -305,7 +308,8 @@ export type DocxBlock = DocxParagraphBlock | DocxImageBlock | DocxTableBlock;
 
 export interface WordPreviewDocument {
   fileName: string;
-  outline: Array<{ id: string; title: string; level: 1 | 2 | 3 }>;
+  fileSizeBytes?: number;
+  outline: Array<{ id: string; title: string; level: 0 | 1 | 2 | 3 }>;
   blocks: DocxBlock[];
   stats: {
     headings: number;

@@ -139,34 +139,51 @@ export function generateTargetPipelineEnv(
   return lines.join('\n');
 }
 
+export interface OrderedBatchTarget {
+  prefix: string;
+  antibodyType: 'VHH' | 'VHVL';
+}
+
 /**
- * Generates strictly sequential batch_run_all.sh with explicit priority target ordering
- * and fixed Word report skip-check (${PREFIX}_Humanization_Report.docx).
+ * Generates strictly sequential batch_run_all.sh with explicit priority target ordering,
+ * automatic VHH / VHVL routing to run_ultimate_pipeline_full_VHH.sh vs run_ultimate_pipeline_full_VHVL.sh,
+ * dual Word report skip detection, per-target fault isolation, and cooldown.
  */
 export function generateBatchDispatcherScript(
   batchPath: string,
-  orderedPrefixes: string[],
+  orderedTargets: Array<string | OrderedBatchTarget>,
   cooldownSeconds: number
 ): string {
   const safeBatchPath = assertSafeRemotePath(batchPath, 'batchPath');
   const safeCooldown = clampInt(cooldownSeconds, 15, 0, 600);
-  const safeOrderArray = orderedPrefixes.map((p) => `  ${bashQuote(assertSafeIdentifier(p, 'prefix'))}`).join('\n');
+  const safeEntries = orderedTargets
+    .map((entry) => {
+      if (typeof entry === 'string') {
+        const p = assertSafeIdentifier(entry, 'prefix');
+        return `  ${bashQuote(`${p}|AUTO`)}`;
+      }
+      const p = assertSafeIdentifier(entry.prefix, 'prefix');
+      const t = entry.antibodyType === 'VHH' ? 'VHH' : 'VHVL';
+      return `  ${bashQuote(`${p}|${t}`)}`;
+    })
+    .join('\n');
 
   return `#!/bin/bash
 # ====================================================================================================
-# Antibody Humanization Sequential Batch Dispatcher (V15.2 Parameterized & Unified)
-# Mode: STRICTLY SEQUENTIAL (顺序沙盒调度，保护 Ceph I/O 与 Slurm GPU 队列稳定性)
+# Antibody Humanization Sequential Batch Dispatcher (V16.0 Dual-Modality VHH/VHVL Auto-Router)
+# Mode: STRICTLY SEQUENTIAL (单一总控顺序调度，按靶点模态自动调用 VHH 或 VHVL 专用主脚本)
 # ====================================================================================================
 set -euo pipefail
 export PYTHONWARNINGS="ignore::FutureWarning"
 
 WORKSPACE_DIR=${bashQuote(safeBatchPath)}
 TARGETS_DIR="\${WORKSPACE_DIR}/Targets"
-PIPELINE_ENGINE="\${WORKSPACE_DIR}/run_ultimate_pipeline_full.sh"
+PIPELINE_ENGINE_VHH="\${WORKSPACE_DIR}/run_ultimate_pipeline_full_VHH.sh"
+PIPELINE_ENGINE_VHVL="\${WORKSPACE_DIR}/run_ultimate_pipeline_full_VHVL.sh"
 COOLDOWN_SECONDS=${safeCooldown}
 
-ORDERED_PREFIXES=(
-${safeOrderArray}
+ORDERED_TARGETS=(
+${safeEntries}
 )
 
 log_info()    { echo "[$(date +'%Y-%m-%d %H:%M:%S')] INFO: $1"; }
@@ -175,30 +192,44 @@ log_warn()    { echo "[$(date +'%Y-%m-%d %H:%M:%S')] WARN: $1"; }
 log_error()   { echo "[$(date +'%Y-%m-%d %H:%M:%S')] ERROR: $1"; }
 
 echo "========================================================================================="
-echo " 启动顺序批处理总控引擎 (Sequential Batch Dispatcher)"
+echo " 启动顺序批处理总控引擎 (Sequential Dual-Modality Batch Dispatcher)"
 echo "========================================================================================="
 log_info "工作主目录 : \${WORKSPACE_DIR}"
 log_info "靶点目录   : \${TARGETS_DIR}"
-log_info "主控管线   : \${PIPELINE_ENGINE}"
-log_info "调度模式   : Strictly Sequential (顺序执行)"
+log_info "VHH 主脚本 : \${PIPELINE_ENGINE_VHH}"
+log_info "VHVL主脚本 : \${PIPELINE_ENGINE_VHVL}"
+log_info "调度模式   : Strictly Sequential (逐个顺序执行，互不争抢 GPU)"
 log_info "批间冷却   : \${COOLDOWN_SECONDS}s"
 
-if [ ! -f "$PIPELINE_ENGINE" ]; then
-    log_error "未找到底层主控管线文件 -> $PIPELINE_ENGINE"
+if [ ! -f "$PIPELINE_ENGINE_VHH" ] && [ ! -f "$PIPELINE_ENGINE_VHVL" ]; then
+    log_error "未找到底层主控管线脚本 -> $PIPELINE_ENGINE_VHH / $PIPELINE_ENGINE_VHVL"
     exit 1
+fi
+
+# 并发互斥锁：防止同一批次被重复启动两个顺序总控进程
+LOCK_FILE="\${WORKSPACE_DIR}/.batch_runner.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log_error "检测到该批次已有正在运行的顺序调度进程 (lock: \${LOCK_FILE})，本次重复启动已安全退出。"
+        exit 1
+    fi
 fi
 
 # 支持通过命令行传入单个 PREFIX 仅续传该靶点
 ONLY_PREFIX="\${1:-}"
 
 GLOBAL_START_TS=$(date +%s)
-TOTAL_TARGETS=\${#ORDERED_PREFIXES[@]}
+TOTAL_TARGETS=\${#ORDERED_TARGETS[@]}
 CURRENT_INDEX=0
 SUCCESS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
 
-for PREFIX in "\${ORDERED_PREFIXES[@]}"; do
+for ENTRY in "\${ORDERED_TARGETS[@]}"; do
+    PREFIX="\${ENTRY%%|*}"
+    DECLARED_TYPE="\${ENTRY##*|}"
+
     if [ -n "$ONLY_PREFIX" ] && [ "$PREFIX" != "$ONLY_PREFIX" ]; then
         continue
     fi
@@ -209,27 +240,54 @@ for PREFIX in "\${ORDERED_PREFIXES[@]}"; do
         continue
     fi
 
+    # 若未显式声明模态，自动根据输入文件是否含 VL 块判定 VHH / VHVL
+    TARGET_TYPE="$DECLARED_TYPE"
+    if [ "$TARGET_TYPE" != "VHH" ] && [ "$TARGET_TYPE" != "VHVL" ]; then
+        if grep -q " VL" "$txt_file" 2>/dev/null; then
+            TARGET_TYPE="VHVL"
+        else
+            TARGET_TYPE="VHH"
+        fi
+    fi
+
+    if [ "$TARGET_TYPE" == "VHH" ]; then
+        PIPELINE_ENGINE="$PIPELINE_ENGINE_VHH"
+    else
+        PIPELINE_ENGINE="$PIPELINE_ENGINE_VHVL"
+    fi
+
+    if [ ! -f "$PIPELINE_ENGINE" ]; then
+        log_error "靶点 [ \${PREFIX} ] (\${TARGET_TYPE}) 所需主脚本缺失 -> \${PIPELINE_ENGINE}"
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        continue
+    fi
+
     CURRENT_INDEX=$((CURRENT_INDEX + 1))
     echo ""
     echo ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>"
-    echo "▶ [顺序进度: \${CURRENT_INDEX}/\${TOTAL_TARGETS}] 处理靶点家族: [ \${PREFIX} ]"
+    echo "▶ [顺序进度: \${CURRENT_INDEX}/\${TOTAL_TARGETS}] 处理靶点家族: [ \${PREFIX} ] | 模态: [ \${TARGET_TYPE} ]"
     echo ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>"
 
     TARGET_WORKSPACE="\${TARGETS_DIR}/\${PREFIX}"
     mkdir -p "$TARGET_WORKSPACE"
+    STATE_FILE="\${TARGET_WORKSPACE}/.target_state"
 
-    # 修复原版命名不一致问题：与 run_ultimate_pipeline_full.sh 的 FINAL_WORD_REPORT 保持一致
-    EXPECTED_REPORT="\${TARGET_WORKSPACE}/\${PREFIX}_Humanization_Report.docx"
-    if [ -s "$EXPECTED_REPORT" ]; then
-        log_success "SKIP: 探测到已完成报告 -> $(basename "$EXPECTED_REPORT")，自动跳过。"
+    # 兼容检测两种 Word 报告命名，防止重复计算
+    EXPECTED_REPORT_A="\${TARGET_WORKSPACE}/\${PREFIX}_Humanization_Report.docx"
+    EXPECTED_REPORT_B="\${TARGET_WORKSPACE}/\${PREFIX}_antibody_humanization_report.docx"
+    if [ -s "$EXPECTED_REPORT_A" ] || [ -s "$EXPECTED_REPORT_B" ]; then
+        echo "COMPLETED" > "$STATE_FILE" 2>/dev/null || true
+        log_success "SKIP: 探测到已完成 Word 报告，自动跳过靶点 [ \${PREFIX} ]。"
         SKIP_COUNT=$((SKIP_COUNT + 1))
         continue
     fi
 
     TARGET_START_TS=$(date +%s)
+    echo "RUNNING" > "$STATE_FILE" 2>/dev/null || true
     cp "$txt_file" "\${TARGET_WORKSPACE}/input.txt"
     log_info "沙盒构建完成: \${TARGET_WORKSPACE}"
-    log_info "复现指令: cd \${TARGET_WORKSPACE} && bash \${PIPELINE_ENGINE} \"input.txt\" \"\${PREFIX}\""
+    log_info "路由主脚本  : $(basename "$PIPELINE_ENGINE")"
+    log_info "复现指令    : cd \${TARGET_WORKSPACE} && bash \${PIPELINE_ENGINE} \"input.txt\" \"\${PREFIX}\""
 
     set +e
     (
@@ -244,15 +302,17 @@ for PREFIX in "\${ORDERED_PREFIXES[@]}"; do
     FORMATTED_TIME=$(printf '%02dh:%02dm:%02ds' $((TARGET_DURATION/3600)) $((TARGET_DURATION%3600/60)) $((TARGET_DURATION%60)))
 
     if [ $PIPELINE_EXIT_CODE -eq 0 ]; then
-        log_success "靶点 [ \${PREFIX} ] 处理圆满完成！(耗时: \${FORMATTED_TIME})"
+        echo "COMPLETED" > "$STATE_FILE" 2>/dev/null || true
+        log_success "靶点 [ \${PREFIX} ] (\${TARGET_TYPE}) 处理圆满完成！(耗时: \${FORMATTED_TIME})"
         SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     else
-        log_error "靶点 [ \${PREFIX} ] 故障熔断 (Exit Code: \${PIPELINE_EXIT_CODE}，耗时: \${FORMATTED_TIME})，故障已隔离。"
+        echo "FAILED:\${PIPELINE_EXIT_CODE}" > "$STATE_FILE" 2>/dev/null || true
+        log_error "靶点 [ \${PREFIX} ] (\${TARGET_TYPE}) 故障熔断 (Exit Code: \${PIPELINE_EXIT_CODE}，耗时: \${FORMATTED_TIME})，故障已隔离。"
         FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 
     if [ -z "$ONLY_PREFIX" ] && [ "$CURRENT_INDEX" -lt "$TOTAL_TARGETS" ] && [ "$COOLDOWN_SECONDS" -gt 0 ]; then
-        log_info "顺序冷却 \${COOLDOWN_SECONDS} 秒，释放存储与 Slurm I/O 句柄..."
+        log_info "顺序冷却 \${COOLDOWN_SECONDS} 秒，释放存储与 Slurm GPU/I/O 句柄..."
         sleep "$COOLDOWN_SECONDS"
     fi
 done
@@ -270,20 +330,30 @@ echo "==========================================================================
 }
 
 /**
- * Generates the unified parameterized run_ultimate_pipeline_full.sh
- * Reads ./pipeline.env from each target's sandbox directory, keeping remote 01-18 scripts untouched.
+ * Generates official modality-specific run_ultimate_pipeline_full_VHH.sh or
+ * run_ultimate_pipeline_full_VHVL.sh aligned 1:1 with user's production scripts
+ * while supporting optional per-target ./pipeline.env overrides.
  */
-export function generateUnifiedPipelineScript(toolchain: ToolchainSettings): string {
+export function generatePipelineScriptForModality(
+  toolchain: ToolchainSettings,
+  modality: 'VHH' | 'VHVL'
+): string {
   const defaultScriptDir = assertSafeRemotePath(toolchain.scriptDir, 'scriptDir');
   const defaultCondaProfile = assertSafeRemotePath(toolchain.condaProfile, 'condaProfile');
   const defaultOasisDb = assertSafeRemotePath(toolchain.oasisDb, 'oasisDb');
   const defaultImgtDbDir = assertSafeRemotePath(toolchain.imgtDbDir, 'imgtDbDir');
   const defaultCpuPartition = assertSafeToken(toolchain.cpuPartition, 'cpuPartition');
 
+  const isVhh = modality === 'VHH';
+  const defMaxVh = isVhh ? 11 : 7;
+  const defMaxVl = isVhh ? 1 : 7;
+  const defMinMuts = isVhh ? 3 : 1;
+  const defMaxMuts = isVhh ? 11 : 12;
+
   return `#!/bin/bash
 # ====================================================================================================
-# AI-Driven Antibody Humanization Ultimate Pipeline (V17.8 Parameterized Unified Edition)
-# 支持单靶点 pipeline.env 注入，兼容 VHH 与 VHVL 同批顺序混跑，零改动复用远程 01-18 脚本
+# AI-Driven Antibody Humanization Ultimate Pipeline (V17.8 ${modality} Production Edition)
+# 严格对齐 run_ultimate_pipeline_full_${modality}.sh 逻辑与目录结构，支持可选 ./pipeline.env 单靶点覆写
 # ====================================================================================================
 set -euo pipefail
 ulimit -n 1048576 || true
@@ -296,7 +366,8 @@ if [ -f "./pipeline.env" ]; then
     source "./pipeline.env"
 fi
 
-# 2. 默认兜底参数 (均可通过 ./pipeline.env 覆写)
+# 2. ${modality} 专用官方默认参数 (可通过 ./pipeline.env 覆写)
+ANTIBODY_TYPE="\${ANTIBODY_TYPE:-${modality}}"
 SCRIPT_DIR="\${SCRIPT_DIR:-${defaultScriptDir}}"
 CONDA_PROFILE="\${CONDA_PROFILE:-${defaultCondaProfile}}"
 OASIS_DB="\${OASIS_DB:-${defaultOasisDb}}"
@@ -314,10 +385,10 @@ S1_MAX_K="\${S1_MAX_K:-1}"
 S1_MODE="\${S1_MODE:-all}"
 S1_LIMIT="\${S1_LIMIT:-500}"
 
-S2_MAX_VH="\${S2_MAX_VH:-7}"
-S2_MAX_VL="\${S2_MAX_VL:-7}"
-S2_MIN_MUTS="\${S2_MIN_MUTS:-1}"
-S2_MAX_MUTS="\${S2_MAX_MUTS:-12}"
+S2_MAX_VH="\${S2_MAX_VH:-${defMaxVh}}"
+S2_MAX_VL="\${S2_MAX_VL:-${defMaxVl}}"
+S2_MIN_MUTS="\${S2_MIN_MUTS:-${defMinMuts}}"
+S2_MAX_MUTS="\${S2_MAX_MUTS:-${defMaxMuts}}"
 S2_MAX_CLINICAL_CANDIDATES="\${S2_MAX_CLINICAL_CANDIDATES:-150000}"
 S2_SWEET_SPOT_K="\${S2_SWEET_SPOT_K:--1}"
 S2_GAUSSIAN_SIGMA="\${S2_GAUSSIAN_SIGMA:-2}"

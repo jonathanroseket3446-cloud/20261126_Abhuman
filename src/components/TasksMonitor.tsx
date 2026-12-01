@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   CheckCircle2,
   Clock,
   Download,
@@ -24,6 +25,8 @@ import {
   ToolchainSettings,
 } from '../types';
 import { DEFAULT_VHH_PARAMS, DEFAULT_VHVL_PARAMS } from '../utils/defaults';
+import { downloadVerifiedFile, triggerStreamingArchiveDownload } from '../utils/download';
+import type { HelpSectionId } from './HelpPage';
 import InfoTooltip from './InfoTooltip';
 import ParameterPanel from './ParameterPanel';
 
@@ -39,6 +42,7 @@ interface TasksMonitorProps {
     antibodyType: AntibodyType | 'Unknown';
   }) => void;
   onGoToSettings: () => void;
+  onOpenHelp?: (section: HelpSectionId) => void;
 }
 
 interface ConfirmActionState {
@@ -66,6 +70,7 @@ export default function TasksMonitor({
   highlightBatchId,
   onOpenResults,
   onGoToSettings,
+  onOpenHelp,
 }: TasksMonitorProps) {
   const [batches, setBatches] = useState<BatchJobStatus[]>([]);
   const [loading, setLoading] = useState(false);
@@ -123,6 +128,18 @@ export default function TasksMonitor({
     const timer = setInterval(() => fetchJobs(true), 15000);
     return () => clearInterval(timer);
   }, [sshConnected, fetchJobs]);
+
+  useEffect(() => {
+    if (!logModal && !rerunModal && !confirmState) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmState && !confirmBusy) setConfirmState(null);
+      else if (rerunModal && !rerunModal.submitting) setRerunModal(null);
+      else if (logModal) setLogModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [logModal, rerunModal, confirmState, confirmBusy]);
 
   const fetchLogs = async (batchId: string, targetPrefix?: string, lines = 350) => {
     setLogModal({ batchId, targetPrefix, content: '', loading: true, lines });
@@ -212,13 +229,17 @@ export default function TasksMonitor({
     }
   };
 
-  const triggerDownload = (url: string) => {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+  const triggerDownload = (
+    url: string,
+    type: string,
+    fallbackName: string,
+    label: string
+  ) => {
+    if (type === 'all') {
+      triggerStreamingArchiveDownload(url, label);
+      return;
+    }
+    void downloadVerifiedFile(url, fallbackName, label);
   };
 
   const buildDownloadUrl = (batchId: string, type: string, targetPrefix?: string) => {
@@ -291,10 +312,10 @@ export default function TasksMonitor({
       {/* Header Bar */}
       <div className="tech-card tech-accent-bar rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-mono tracking-[0.14em] bg-gradient-to-r from-blue-700 to-cyan-600 bg-clip-text text-transparent font-bold">
+          <p className="studio-kicker">
             Live Slurm Telemetry · 15s Sync
           </p>
-          <h1 className="text-2xl font-extrabold text-slate-950 tracking-tight mt-1">
+          <h1 className="studio-page-title text-2xl mt-1">
             HPC Cluster Monitor &amp; Deliverables
           </h1>
           <p className="text-[13px] text-slate-600 font-mono tabular-nums mt-1">
@@ -303,15 +324,28 @@ export default function TasksMonitor({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => fetchJobs(false)}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-slate-800 bg-white border border-slate-300 hover:border-blue-400 hover:text-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-4 h-4 text-blue-600 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Status
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenHelp && (
+            <button
+              type="button"
+              onClick={() => onOpenHelp('parameters')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold text-slate-700 bg-white border border-slate-300 hover:border-blue-400 hover:text-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Open Stage Rerun & Slurm Monitor Guide"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+              Guide
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => fetchJobs(false)}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-slate-800 bg-white border border-slate-300 hover:border-blue-400 hover:text-blue-700 rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 text-blue-600 ${loading ? 'animate-spin' : ''}`} />
+            Refresh Status
+          </button>
+        </div>
       </div>
 
       {loading && batches.length === 0 ? (
@@ -387,7 +421,14 @@ export default function TasksMonitor({
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => triggerDownload(buildDownloadUrl(batch.batchId, 'deliverables'))}
+                        onClick={() =>
+                          triggerDownload(
+                            buildDownloadUrl(batch.batchId, 'deliverables'),
+                            'deliverables',
+                            `${batch.batchId}_deliverables.tar.gz`,
+                            `${batch.batchId} 交付物精简包`
+                          )
+                        }
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -395,16 +436,23 @@ export default function TasksMonitor({
                       </button>
                       <button
                         type="button"
-                        onClick={() => triggerDownload(buildDownloadUrl(batch.batchId, 'all'))}
+                        onClick={() =>
+                          triggerDownload(
+                            buildDownloadUrl(batch.batchId, 'all'),
+                            'all',
+                            `${batch.batchId}_all.tar.gz`,
+                            `${batch.batchId} 全量归档`
+                          )
+                        }
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         Full Archive
                       </button>
                       <InfoTooltip
-                        title="交付物精简包 vs 全量归档"
-                        meaning="Deliverables（交付物精简包）仅流式打包核心结果：Word 报告 (.docx)、Dreamteam & Dashboard CSV、合成用 FASTA 及 Stage 1 CDR 分析报告，下载极快。"
-                        method="Full Archive（全量归档）会通过 tar.gz 流式打包整个批次目录，包含所有 AlphaFold3 CIF 三维结构与 MSA 中间文件，体积可能达数 GB。"
-                        recommended="日常汇报交付请选 Deliverables；仅需备份 AF3 原始结构文件时再选 Full Archive。"
+                        title="交付物精简包（校验下载）vs 全量归档"
+                        meaning="Deliverables（交付物精简包）包含 Word 报告 (.docx)、Dreamteam & Dashboard CSV、合成 FASTA 与 Stage 1 分析报告；远程打包后自动执行 gzip -t 校验并经由 SFTP / 256 KB 分块 Base64 + Content-Length 完整核验下载，杜绝堡垒机截断。"
+                        method="Full Archive（全量归档）通过流式 tar.gz 打包整个批次目录（含全部 AF3 CIF/PDB 与 MSA 中间文件，体积可能达数 GB）。"
+                        recommended="日常汇报交付请选 Deliverables；仅需备份 AF3 原始全量结构文件时再选 Full Archive。"
                       />
                     </div>
 
@@ -415,7 +463,7 @@ export default function TasksMonitor({
                           setConfirmState({
                             title: `Stop entire batch ${batch.batchId}?`,
                             description:
-                              'Terminates the remote batch_run_all.sh master process and executes targeted scancel on AF3MSA / AF3Fold Slurm jobs for this batch. Completed intermediate checkpoints remain intact for future resume.',
+                              'Terminates the remote batch runner process and cancels active AF3MSA / AF3Fold Slurm jobs for this batch. Completed intermediate checkpoints remain intact for future resume.',
                             confirmLabel: 'Stop Batch',
                             danger: true,
                             onConfirm: async () => {
@@ -578,7 +626,7 @@ export default function TasksMonitor({
                                 <button
                                   type="button"
                                   onClick={() => openRerunModal(batch.batchId, target)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer whitespace-nowrap"
                                   title="Checkpoint resume or tune parameters and rerun from a selected stage"
                                 >
                                   <RotateCcw className="w-3 h-3" />
@@ -595,8 +643,8 @@ export default function TasksMonitor({
                                         antibodyType: target.antibodyType,
                                       })
                                     }
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer"
-                                    title="Open Analytics Dashboard, curate Dreamteam CSV, and regenerate Word report"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer whitespace-nowrap"
+                                    title="Open Analytics Dashboard, curate finalist table, and regenerate Word report"
                                   >
                                     <BarChart3 className="w-3 h-3" />
                                     Analytics / Trim
@@ -607,10 +655,15 @@ export default function TasksMonitor({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      triggerDownload(buildDownloadUrl(batch.batchId, 'dreamteam_csv', target.prefix))
+                                      triggerDownload(
+                                        buildDownloadUrl(batch.batchId, 'dreamteam_csv', target.prefix),
+                                        'dreamteam_csv',
+                                        `${target.prefix}_top_dreamteam_report.csv`,
+                                        `${target.prefix} 终选 CSV`
+                                      )
                                     }
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
-                                    title="Download _top_dreamteam_report.csv"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer whitespace-nowrap"
+                                    title="Download curated finalist table (CSV)"
                                   >
                                     CSV
                                   </button>
@@ -620,10 +673,15 @@ export default function TasksMonitor({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      triggerDownload(buildDownloadUrl(batch.batchId, 'docx', target.prefix))
+                                      triggerDownload(
+                                        buildDownloadUrl(batch.batchId, 'docx', target.prefix),
+                                        'docx',
+                                        `${target.prefix}_Humanization_Report.docx`,
+                                        `${target.prefix} Word 报告`
+                                      )
                                     }
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded cursor-pointer"
-                                    title="Download final Word (.docx) report"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded cursor-pointer whitespace-nowrap"
+                                    title="Download verified Word (.docx) report"
                                   >
                                     <FileText className="w-3 h-3" />
                                     Word
@@ -634,9 +692,14 @@ export default function TasksMonitor({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      triggerDownload(buildDownloadUrl(batch.batchId, 'fasta', target.prefix))
+                                      triggerDownload(
+                                        buildDownloadUrl(batch.batchId, 'fasta', target.prefix),
+                                        'fasta',
+                                        `${target.prefix}_top_dreamteam_for_synthesis.fasta`,
+                                        `${target.prefix} 合成 FASTA`
+                                      )
                                     }
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer whitespace-nowrap"
                                     title="Download gene synthesis FASTA"
                                   >
                                     FASTA
@@ -646,10 +709,15 @@ export default function TasksMonitor({
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    triggerDownload(buildDownloadUrl(batch.batchId, 'results', target.prefix))
+                                    triggerDownload(
+                                      buildDownloadUrl(batch.batchId, 'results', target.prefix),
+                                      'results',
+                                      `${target.prefix}_deliverables.tar.gz`,
+                                      `${target.prefix} 交付物压缩包`
+                                    )
                                   }
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
-                                  title="Download target deliverables bundle (.tar.gz)"
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer whitespace-nowrap"
+                                  title="Download verified target deliverables bundle (.tar.gz)"
                                 >
                                   <Download className="w-3 h-3" />
                                 </button>
@@ -738,7 +806,7 @@ export default function TasksMonitor({
                 <h3 className="text-sm font-semibold font-mono text-slate-900">
                   {logModal.targetPrefix
                     ? `${logModal.batchId} / ${logModal.targetPrefix} · Audit Log`
-                    : `${logModal.batchId} · Master Batch Log (batch_run.log)`}
+                    : `${logModal.batchId} · Master Batch Log`}
                 </h3>
                 <p className="text-[11px] text-slate-500">Showing tail {logModal.lines} lines of remote output</p>
               </div>
@@ -789,7 +857,7 @@ export default function TasksMonitor({
                   Resume / Stage Rerun · {rerunModal.target.prefix}
                 </h3>
                 <p className="text-[13px] text-slate-600 mt-0.5">
-                  Updates remote pipeline.env and clears only the selected stage &amp; downstream anchors while preserving upstream AF3 compute caches.
+                  Updates target run parameters and clears only the selected stage &amp; downstream checkpoints while preserving upstream AF3 compute caches.
                 </p>
               </div>
               <button
@@ -807,8 +875,8 @@ export default function TasksMonitor({
                   <span className="text-[13px] font-bold text-slate-950">Select Rerun Entry Stage</span>
                   <InfoTooltip
                     title="按阶段精准重跑 (保护上游算力)"
-                    meaning="允许在修改部分下游参数后，仅清理目标阶段及其下游的锚点文件，完整保留耗时的上游 AlphaFold3 结构与 MSA 缓存。"
-                    method="例如调整 Stage 5 的 top_k 或 sweet_spot_k 后选择“Stage 5 重跑”，系统会先覆盖该靶点的 pipeline.env，再直接运行 17/18 脚本。"
+                    meaning="允许在修改部分下游参数后，仅清理目标阶段及其下游的检查点，完整保留耗时的上游 AlphaFold3 结构与 MSA 缓存。"
+                    method="例如调整 Stage 5 的终选配额或中心 K 值后选择“Stage 5 重跑”，系统会更新目标运行配置并直接重新生成终选名单与 Word 交付报告。"
                     recommended="• 任务意外中断：选 0（智能断点续跑）。\n• 仅调整终选数量或 Word 报告：选 Stage 5（数分钟完成）。"
                   />
                 </div>
@@ -829,7 +897,7 @@ export default function TasksMonitor({
 
               <div className="pt-2">
                 <ParameterPanel
-                  title="Update Target pipeline.env Parameters"
+                  title="Update Target Run Parameters"
                   subtitle="Example: modify Stage 5 top_k and rerun from Stage 5 to regenerate the Word deliverable in minutes."
                   params={rerunModal.params}
                   isVhh={rerunModal.target.antibodyType === 'VHH'}

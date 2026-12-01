@@ -9,8 +9,8 @@ import {
   assertSafeRemotePath,
   bashQuote,
   generateBatchDispatcherScript,
+  generatePipelineScriptForModality,
   generateTargetPipelineEnv,
-  generateUnifiedPipelineScript,
 } from './src/server/scriptTemplates';
 import {
   AntibodyType,
@@ -20,7 +20,7 @@ import {
   TargetPipelineParams,
   ToolchainSettings,
 } from './src/types';
-import { parseDocxBuffer } from './src/server/docxParser';
+import { getWordMediaAsset, parseDocxBuffer } from './src/server/docxParser';
 
 const app = express();
 const PORT = 3000;
@@ -53,6 +53,8 @@ async function withSSH<T>(callback: (ssh: SshClient) => Promise<T>): Promise<T> 
           username: globalSshConfig!.sshUser,
           password: globalSshConfig!.sshPass,
           readyTimeout: 15000,
+          keepaliveInterval: 15000,
+          keepaliveCountMax: 3,
         });
     });
     return await callback(ssh);
@@ -73,13 +75,36 @@ async function withSSH<T>(callback: (ssh: SshClient) => Promise<T>): Promise<T> 
 function execSSH(
   ssh: SshClient,
   command: string,
-  stdinContent?: string | Buffer
+  stdinContent?: string | Buffer,
+  timeoutMs = 90000
 ): Promise<{ out: string; errOut: string; code: number }> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (err: Error | null, res?: { out: string; errOut: string; code: number }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res!);
+    };
+
     ssh.exec(command, (err, stream) => {
-      if (err) return reject(err);
+      if (err) return finish(err);
       let out = '';
       let errOut = '';
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          try {
+            stream.close();
+          } catch {
+            // ignore
+          }
+          finish(new Error(`SSH 命令执行超时 (${Math.round(timeoutMs / 1000)}s)`));
+        }, timeoutMs);
+      }
+
       stream.on('data', (chunk: Buffer) => {
         out += chunk.toString('utf8');
       });
@@ -87,9 +112,9 @@ function execSSH(
         errOut += chunk.toString('utf8');
       });
       stream.on('close', (code: number | null) => {
-        resolve({ out, errOut, code: code ?? 0 });
+        finish(null, { out, errOut, code: code ?? 0 });
       });
-      stream.on('error', reject);
+      stream.on('error', (streamErr: Error) => finish(streamErr));
       if (stdinContent !== undefined) {
         stream.end(stdinContent);
       }
@@ -97,12 +122,623 @@ function execSSH(
   });
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// ==================== Adaptive SFTP / Chunked-Base64 Transport Manager ====================
+// Auto-detects SFTP support on an isolated probe connection and caches per SSH endpoint so
+// bastions without SFTP (e.g. JumpServer) automatically fall back to verified chunked Base64
+// with zero per-request timeout penalty and zero risk of poisoning active SSH sessions.
+
+interface SftpCapabilityEntry {
+  supported: boolean;
+  checkedAt: number;
+  reason: string;
+}
+
+const SFTP_CAPABILITY_TTL_MS = 30 * 60 * 1000; // 30 min (reset immediately on reconnect/disconnect)
+const SFTP_OPEN_TIMEOUT_MS = 4500;
+const sftpCapabilityCache = new Map<string, SftpCapabilityEntry>();
+const sftpProbeInFlight = new Map<string, Promise<SftpCapabilityEntry>>();
+
+function getCurrentSshKey(): string | null {
+  if (!globalSshConfig) return null;
+  return `${globalSshConfig.sshHost}:${globalSshConfig.sshPort || 22}:${globalSshConfig.sshUser}`;
+}
+
+function getCachedSftpCapability(key: string | null): SftpCapabilityEntry | null {
+  if (!key) return null;
+  const entry = sftpCapabilityCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.checkedAt > SFTP_CAPABILITY_TTL_MS) {
+    sftpCapabilityCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedSftpCapability(key: string | null, supported: boolean, reason: string): SftpCapabilityEntry {
+  const entry: SftpCapabilityEntry = { supported, checkedAt: Date.now(), reason };
+  if (key) {
+    sftpCapabilityCache.set(key, entry);
+  }
+  return entry;
+}
+
+function clearSftpCapabilityCache(key?: string | null): void {
+  if (key) {
+    sftpCapabilityCache.delete(key);
+    sftpProbeInFlight.delete(key);
+  } else {
+    sftpCapabilityCache.clear();
+    sftpProbeInFlight.clear();
+  }
+}
+
+async function openSftpWithTimeout(ssh: SshClient, timeoutMs = SFTP_OPEN_TIMEOUT_MS): Promise<any> {
+  return new Promise<any>((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        reject(new Error(`SFTP subsystem open timed out (${Math.round(timeoutMs / 1000)}s)`));
+      }
+    }, timeoutMs);
+    ssh.sftp((err, client) => {
+      if (done) {
+        try {
+          client?.end();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      if (err) return reject(err);
+      resolve(client);
+    });
+  });
+}
+
+async function probeSftpOnIsolatedConnection(timeoutMs = SFTP_OPEN_TIMEOUT_MS): Promise<{ supported: boolean; reason: string }> {
+  try {
+    return await withSSH(async (probeSsh) => {
+      const sftp = await openSftpWithTimeout(probeSsh, timeoutMs);
+      try {
+        // Verify SFTP actually handles protocol packets (some bastions accept channel open then close on first packet)
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error('SFTP realpath probe timed out'));
+            }
+          }, 3500);
+          sftp.realpath('.', (err: Error | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) return reject(err);
+            resolve();
+          });
+        });
+        return { supported: true, reason: 'SFTP subsystem verified' };
+      } finally {
+        try {
+          sftp.end();
+        } catch {
+          // ignore
+        }
+      }
+    });
+  } catch (err: any) {
+    const msg = err?.message || 'SFTP subsystem unavailable';
+    return { supported: false, reason: msg };
+  }
+}
+
+async function ensureSftpCapability(forceProbe = false): Promise<SftpCapabilityEntry> {
+  const key = getCurrentSshKey();
+  if (!key) {
+    return { supported: false, checkedAt: Date.now(), reason: 'SSH not configured' };
+  }
+  if (!forceProbe) {
+    const cached = getCachedSftpCapability(key);
+    if (cached) return cached;
+  } else {
+    sftpCapabilityCache.delete(key);
+  }
+
+  const existing = sftpProbeInFlight.get(key);
+  if (existing) return existing;
+
+  const probePromise = probeSftpOnIsolatedConnection(SFTP_OPEN_TIMEOUT_MS)
+    .then((result) => setCachedSftpCapability(key, result.supported, result.reason))
+    .finally(() => {
+      sftpProbeInFlight.delete(key);
+    });
+
+  sftpProbeInFlight.set(key, probePromise);
+  return probePromise;
+}
+
+async function uploadContentViaChunkedBase64(
+  ssh: SshClient,
+  remoteFilePath: string,
+  buf: Buffer,
+  tmpPath: string
+): Promise<void> {
+  const expectedSize = buf.length;
+  const chunkSize = 128 * 1024;
+
+  try {
+    if (expectedSize === 0) {
+      const emptyRes = await execSSH(
+        ssh,
+        `: > ${bashQuote(tmpPath)} && mv -f ${bashQuote(tmpPath)} ${bashQuote(remoteFilePath)} && echo "OK"`,
+        undefined,
+        15000
+      );
+      if (emptyRes.code !== 0 || !emptyRes.out.includes('OK')) {
+        throw new Error(emptyRes.errOut.trim() || 'empty file write failed');
+      }
+      return;
+    }
+
+    // Fast path for files <= 128 KB (scripts, pipeline.env, manifests, typical FASTA/CSV):
+    // single atomic write + byte-count verification + mv in one SSH exec.
+    if (expectedSize <= chunkSize) {
+      const b64 = buf.toString('base64');
+      let lastErr: Error | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const singleCmd =
+            `base64 -d > ${bashQuote(tmpPath)} && ` +
+            `SZ=$(stat -c '%s' ${bashQuote(tmpPath)} 2>/dev/null || wc -c < ${bashQuote(tmpPath)} | tr -d ' '); ` +
+            `if [ "$SZ" = "${expectedSize}" ]; then mv -f ${bashQuote(tmpPath)} ${bashQuote(remoteFilePath)} && echo "OK"; ` +
+            `else rm -f ${bashQuote(tmpPath)}; echo "SIZE_MISMATCH:$SZ"; exit 1; fi`;
+          const res = await execSSH(ssh, singleCmd, b64, 30000);
+          if (res.code === 0 && res.out.includes('OK')) {
+            return;
+          }
+          lastErr = new Error(res.out.trim() || res.errOut.trim() || `exited ${res.code}`);
+        } catch (err: any) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      throw lastErr || new Error('Base64 single-chunk upload failed');
+    }
+
+    // Multi-chunk path for large files (> 128 KB):
+    // Each 128 KB chunk is decoded to a per-chunk temp file, byte-verified, and only then appended,
+    // so retries are 100% idempotent and never corrupt the target file.
+    const partPath = `${tmpPath}.part`;
+    await execSSH(ssh, `: > ${bashQuote(tmpPath)} && rm -f ${bashQuote(partPath)}`, undefined, 15000);
+
+    for (let offset = 0; offset < expectedSize; offset += chunkSize) {
+      const slice = buf.subarray(offset, Math.min(expectedSize, offset + chunkSize));
+      const b64 = slice.toString('base64');
+      let chunkOk = false;
+      let chunkErr: Error | null = null;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const chunkCmd =
+            `base64 -d > ${bashQuote(partPath)} && ` +
+            `PSZ=$(stat -c '%s' ${bashQuote(partPath)} 2>/dev/null || wc -c < ${bashQuote(partPath)} | tr -d ' '); ` +
+            `if [ "$PSZ" = "${slice.length}" ]; then cat ${bashQuote(partPath)} >> ${bashQuote(tmpPath)} && rm -f ${bashQuote(partPath)} && echo "CHUNK_OK"; ` +
+            `else rm -f ${bashQuote(partPath)}; echo "CHUNK_MISMATCH:$PSZ"; exit 1; fi`;
+          const res = await execSSH(ssh, chunkCmd, b64, 30000);
+          if (res.code === 0 && res.out.includes('CHUNK_OK')) {
+            chunkOk = true;
+            break;
+          }
+          chunkErr = new Error(res.out.trim() || res.errOut.trim() || `chunk exited ${res.code}`);
+        } catch (err: any) {
+          chunkErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+
+      if (!chunkOk) {
+        throw chunkErr || new Error('Base64 chunk upload failed');
+      }
+    }
+
+    const verify = await execSSH(
+      ssh,
+      `SZ=$(stat -c '%s' ${bashQuote(tmpPath)} 2>/dev/null || wc -c < ${bashQuote(tmpPath)} | tr -d ' '); if [ "$SZ" = "${expectedSize}" ]; then mv -f ${bashQuote(tmpPath)} ${bashQuote(remoteFilePath)} && echo "OK"; else rm -f ${bashQuote(tmpPath)}; echo "SIZE_MISMATCH:$SZ"; exit 1; fi`,
+      undefined,
+      15000
+    );
+    if (verify.code !== 0 || !verify.out.includes('OK')) {
+      throw new Error(`上传字节校验失败 (${verify.out.trim() || verify.errOut.trim()})`);
+    }
+  } catch (err: any) {
+    await execSSH(ssh, `rm -f ${bashQuote(tmpPath)} ${bashQuote(`${tmpPath}.part`)}`, undefined, 10000).catch(() => undefined);
+    throw err;
+  }
+}
+
 async function uploadContentViaSsh(ssh: SshClient, remoteFilePath: string, content: string): Promise<void> {
-  const b64 = Buffer.from(content, 'utf8').toString('base64');
-  const cmd = `base64 -d > ${bashQuote(remoteFilePath)}`;
-  const res = await execSSH(ssh, cmd, b64);
-  if (res.code !== 0) {
-    throw new Error(`Failed to upload ${path.posix.basename(remoteFilePath)}: ${res.errOut || 'write error'}`);
+  const buf = Buffer.from(content, 'utf8');
+  const expectedSize = buf.length;
+  const tmpPath = `${remoteFilePath}.upload_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.tmp`;
+  const sshKey = getCurrentSshKey();
+
+  // Auto-detect SFTP capability once on an isolated probe connection (never poisons caller's `ssh`)
+  const capability = await ensureSftpCapability(false);
+
+  // 1. Primary path: binary-clean SFTP atomic write (.tmp -> verify size -> mv) when SFTP is supported
+  if (capability.supported) {
+    try {
+      const sftp = await openSftpWithTimeout(ssh, SFTP_OPEN_TIMEOUT_MS);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const ws = sftp.createWriteStream(tmpPath, { flags: 'w' });
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                ws.destroy();
+              } catch {
+                // ignore
+              }
+              reject(new Error('SFTP write timeout'));
+            }
+          }, 60000);
+          ws.on('close', () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              resolve();
+            }
+          });
+          ws.on('error', (err: Error) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              reject(err);
+            }
+          });
+          ws.end(buf);
+        });
+      } finally {
+        try {
+          sftp.end();
+        } catch {
+          // ignore
+        }
+      }
+
+      const verify = await execSSH(
+        ssh,
+        `SZ=$(stat -c '%s' ${bashQuote(tmpPath)} 2>/dev/null || wc -c < ${bashQuote(tmpPath)} | tr -d ' '); if [ "$SZ" = "${expectedSize}" ]; then mv -f ${bashQuote(tmpPath)} ${bashQuote(remoteFilePath)} && echo "OK"; else rm -f ${bashQuote(tmpPath)}; echo "SIZE_MISMATCH:$SZ"; exit 1; fi`,
+        undefined,
+        15000
+      );
+      if (verify.code === 0 && verify.out.includes('OK')) {
+        return;
+      }
+      throw new Error(`SFTP 写入校验未通过 (${verify.out.trim() || verify.errOut.trim()})`);
+    } catch (sftpErr: any) {
+      // SFTP failed at runtime: cache SFTP as unavailable so subsequent operations skip it immediately,
+      // and execute the one-time fallback on a fresh SSH connection so a wedged/closed socket cannot break fallback.
+      const reason = sftpErr?.message || 'SFTP upload failed';
+      setCachedSftpCapability(sshKey, false, reason);
+      try {
+        await withSSH(async (freshSsh) => {
+          await execSSH(freshSsh, `rm -f ${bashQuote(tmpPath)}`, undefined, 10000).catch(() => undefined);
+          await uploadContentViaChunkedBase64(freshSsh, remoteFilePath, buf, tmpPath);
+        });
+        return;
+      } catch (fallbackErr: any) {
+        throw new Error(
+          `Failed to upload ${path.posix.basename(remoteFilePath)}: ${fallbackErr?.message || 'write error'}`
+        );
+      }
+    }
+  }
+
+  // 2. Direct Base64 path (when SFTP is known unsupported on this bastion — zero SFTP overhead!)
+  try {
+    await uploadContentViaChunkedBase64(ssh, remoteFilePath, buf, tmpPath);
+  } catch (err: any) {
+    throw new Error(`Failed to upload ${path.posix.basename(remoteFilePath)}: ${err?.message || 'write error'}`);
+  }
+}
+
+function isValidZipBuffer(buf: Buffer): boolean {
+  if (buf.length < 22) return false;
+  // Local file header magic: PK\x03\x04
+  if (buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
+    return false;
+  }
+  // End of Central Directory (EOCD) magic: PK\x05\x06 within last 66 KB
+  const searchStart = Math.max(0, buf.length - 65558);
+  for (let i = buf.length - 22; i >= searchStart; i -= 1) {
+    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function readRemoteFileViaSftp(
+  ssh: SshClient,
+  remoteFilePath: string,
+  expectedSize: number,
+  maxBytes: number,
+  idleTimeoutMs = 20000,
+  totalTimeoutMs = 120000
+): Promise<Buffer> {
+  const sftp = await openSftpWithTimeout(ssh, SFTP_OPEN_TIMEOUT_MS);
+
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let settled = false;
+
+      const stream = sftp.createReadStream(remoteFilePath, { highWaterMark: 64 * 1024 });
+
+      const finish = (err: Error | null, data?: Buffer) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(totalTimer);
+        clearTimeout(idleTimer);
+        if (err) {
+          try {
+            stream.destroy();
+          } catch {
+            // ignore
+          }
+          reject(err);
+        } else {
+          resolve(data!);
+        }
+      };
+
+      const totalTimer = setTimeout(() => {
+        finish(new Error(`SFTP 读取超时 (${Math.round(totalTimeoutMs / 1000)}s)`));
+      }, totalTimeoutMs);
+
+      let idleTimer = setTimeout(() => {
+        finish(new Error(`SFTP 数据流停滞超时 (${Math.round(idleTimeoutMs / 1000)}s)`));
+      }, idleTimeoutMs);
+
+      const resetIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          finish(new Error(`SFTP 数据流停滞超时 (${Math.round(idleTimeoutMs / 1000)}s)`));
+        }, idleTimeoutMs);
+      };
+
+      stream.on('data', (chunk: Buffer) => {
+        resetIdle();
+        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += b.length;
+        if (totalBytes > maxBytes) {
+          finish(new Error(`文件超过允许上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`));
+          return;
+        }
+        chunks.push(b);
+      });
+
+      stream.on('end', () => {
+        const result = Buffer.concat(chunks);
+        if (expectedSize > 0 && result.length !== expectedSize) {
+          finish(new Error(`SFTP 读取字节数不完整 (${result.length} / ${expectedSize} B)`));
+          return;
+        }
+        finish(null, result);
+      });
+
+      stream.on('error', (streamErr: Error) => finish(streamErr));
+    });
+  } finally {
+    try {
+      sftp.end();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function readRemoteFileViaChunkedBase64(
+  ssh: SshClient,
+  remoteFilePath: string,
+  expectedSize: number,
+  chunkBytes = 256 * 1024
+): Promise<Buffer> {
+  const totalChunks = Math.ceil(expectedSize / chunkBytes);
+  const parts: Buffer[] = [];
+  const quotedPath = bashQuote(remoteFilePath);
+
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const remaining = expectedSize - idx * chunkBytes;
+    const expectedLen = Math.min(chunkBytes, remaining);
+    let chunkBuf: Buffer | null = null;
+    let lastErr: Error | null = null;
+
+    // Retry each small 256 KB ASCII chunk up to 3 times (3rd attempt uses a fresh SSH socket)
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const cmd = `dd if=${quotedPath} bs=${chunkBytes} skip=${idx} count=1 2>/dev/null | base64 | tr -d '\\r\\n'`;
+        const res =
+          attempt < 2
+            ? await execSSH(ssh, cmd, undefined, 25000)
+            : await withSSH((freshSsh) => execSSH(freshSsh, cmd, undefined, 25000));
+        if (res.code !== 0) {
+          throw new Error(res.errOut.trim() || `dd/base64 exited with code ${res.code}`);
+        }
+        const cleaned = res.out.replace(/[^A-Za-z0-9+/=]/g, '');
+        const decoded = Buffer.from(cleaned, 'base64');
+        if (decoded.length !== expectedLen) {
+          throw new Error(
+            `分片 ${idx + 1}/${totalChunks} 字节数不匹配 (${decoded.length} / ${expectedLen} B)`
+          );
+        }
+        chunkBuf = decoded;
+        break;
+      } catch (e: any) {
+        lastErr = e instanceof Error ? e : new Error(String(e));
+      }
+    }
+
+    if (!chunkBuf) {
+      throw new Error(
+        `远程文件分片传输失败 (${idx + 1}/${totalChunks}): ${lastErr?.message || 'unknown error'}`
+      );
+    }
+    parts.push(chunkBuf);
+  }
+
+  const full = Buffer.concat(parts);
+  if (full.length !== expectedSize) {
+    throw new Error(`远程文件拼接不完整 (${full.length} / ${expectedSize} B)`);
+  }
+  return full;
+}
+
+/**
+ * Adaptive JumpServer-safe binary file reader:
+ * 1. Queries exact file size & mtime on remote host.
+ * 2. Auto-detects SFTP availability on an isolated probe (cached 30m per SSH endpoint).
+ * 3. Uses binary-clean SFTP when supported; if unsupported or if SFTP errors at runtime,
+ *    automatically caches fallback and transfers via verified 256 KB chunked ASCII Base64.
+ */
+async function readRemoteBinaryFile(
+  ssh: SshClient,
+  remoteFilePath: string,
+  options: { maxBytes: number; requireZip?: boolean }
+): Promise<{ buffer: Buffer; size: number; mtime: string; transport: 'sftp' | 'base64-chunked' }> {
+  const metaCmd = `stat -c '%s %Y' ${bashQuote(remoteFilePath)} 2>/dev/null || (wc -c < ${bashQuote(remoteFilePath)} | awk '{print $1, 0}')`;
+  const metaRes = await execSSH(ssh, metaCmd, undefined, 15000);
+  const [sizeStr, mtimeStr] = metaRes.out.trim().split(/\s+/);
+  const expectedSize = Number(sizeStr);
+  const mtime = mtimeStr || '0';
+
+  if (!Number.isFinite(expectedSize) || expectedSize <= 0) {
+    throw new Error('远程文件为空或无法读取大小');
+  }
+  if (expectedSize > options.maxBytes) {
+    const limitMb = Math.round(options.maxBytes / (1024 * 1024));
+    throw new Error(
+      `远程文件 (${(expectedSize / (1024 * 1024)).toFixed(1)} MB) 超过 ${limitMb} MB 上限`
+    );
+  }
+
+  const sshKey = getCurrentSshKey();
+  const capability = await ensureSftpCapability(false);
+  let sftpErrorMsg = capability.supported ? '' : capability.reason;
+  let needFreshSshForFallback = false;
+
+  if (capability.supported) {
+    try {
+      const sftpBuf = await readRemoteFileViaSftp(ssh, remoteFilePath, expectedSize, options.maxBytes);
+      if (!options.requireZip || isValidZipBuffer(sftpBuf)) {
+        return { buffer: sftpBuf, size: expectedSize, mtime, transport: 'sftp' };
+      }
+      sftpErrorMsg = 'SFTP 返回的 ZIP 尾部校验未通过';
+      setCachedSftpCapability(sshKey, false, sftpErrorMsg);
+      needFreshSshForFallback = true;
+    } catch (sftpErr: any) {
+      sftpErrorMsg = sftpErr?.message || 'SFTP 不可用';
+      setCachedSftpCapability(sshKey, false, sftpErrorMsg);
+      needFreshSshForFallback = true;
+    }
+  }
+
+  // Fallback / Direct Base64 path: JumpServer-safe 256 KB chunked ASCII Base64 transfer.
+  // If SFTP just failed on `ssh`, open a fresh SSH connection so a wedged/closed socket never poisons fallback.
+  const b64Buf = needFreshSshForFallback
+    ? await withSSH((freshSsh) =>
+        readRemoteFileViaChunkedBase64(freshSsh, remoteFilePath, expectedSize, 256 * 1024)
+      )
+    : await readRemoteFileViaChunkedBase64(ssh, remoteFilePath, expectedSize, 256 * 1024);
+
+  if (options.requireZip && !isValidZipBuffer(b64Buf)) {
+    throw new Error(
+      `远程 Word (.docx) 文件本身可能尚未写入完成或已损坏 (大小 ${expectedSize} B; Transport: ${sftpErrorMsg || 'base64-chunked'})`
+    );
+  }
+  return { buffer: b64Buf, size: expectedSize, mtime, transport: 'base64-chunked' };
+}
+
+async function readRemoteTextFileSafe(
+  ssh: SshClient,
+  remoteFilePath: string,
+  maxBytes = 50 * 1024 * 1024
+): Promise<string> {
+  const existsRes = await execSSH(
+    ssh,
+    `[ -s ${bashQuote(remoteFilePath)} ] && echo "YES" || echo "NO"`,
+    undefined,
+    15000
+  );
+  if (existsRes.out.trim() !== 'YES') return '';
+  const { buffer } = await readRemoteBinaryFile(ssh, remoteFilePath, { maxBytes });
+  return buffer.toString('utf8');
+}
+
+async function readRemoteArchiveViaTempFile(
+  ssh: SshClient,
+  buildTarCmd: (tmpTarPath: string) => string,
+  maxBytes = 150 * 1024 * 1024
+): Promise<Buffer> {
+  const tmpTar = `/tmp/abhumanize_dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.tar.gz`;
+  try {
+    const packRes = await execSSH(
+      ssh,
+      `${buildTarCmd(tmpTar)} && gzip -t ${bashQuote(tmpTar)}`,
+      undefined,
+      120000
+    );
+    if (packRes.code !== 0) {
+      throw new Error(packRes.errOut.trim() || '远程打包交付物压缩包失败或无可打包文件');
+    }
+    const { buffer } = await readRemoteBinaryFile(ssh, tmpTar, { maxBytes });
+    return buffer;
+  } finally {
+    await execSSH(ssh, `rm -f ${bashQuote(tmpTar)}`, undefined, 15000).catch(() => undefined);
+  }
+}
+
+// Short-lived in-memory cache of parsed remote Word previews (avoids repeated JumpServer pulls on tab switch)
+const remoteWordPreviewCache = new Map<string, { doc: any; expiresAt: number }>();
+const WORD_PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
+const WORD_PREVIEW_CACHE_MAX = 6;
+
+function getCachedRemoteWordPreview(cacheKey: string): any | null {
+  const hit = remoteWordPreviewCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    remoteWordPreviewCache.delete(cacheKey);
+    return null;
+  }
+  return hit.doc;
+}
+
+function setCachedRemoteWordPreview(cacheKey: string, doc: any): void {
+  if (remoteWordPreviewCache.size >= WORD_PREVIEW_CACHE_MAX) {
+    const oldestKey = remoteWordPreviewCache.keys().next().value;
+    if (oldestKey) remoteWordPreviewCache.delete(oldestKey);
+  }
+  remoteWordPreviewCache.set(cacheKey, {
+    doc,
+    expiresAt: Date.now() + WORD_PREVIEW_CACHE_TTL_MS,
+  });
+}
+
+function invalidateWordPreviewCache(batchId: string, targetName?: string): void {
+  const prefix = targetName ? `${batchId}:${targetName}:` : `${batchId}:`;
+  for (const key of remoteWordPreviewCache.keys()) {
+    if (key.startsWith(prefix)) {
+      remoteWordPreviewCache.delete(key);
+    }
   }
 }
 
@@ -155,10 +791,13 @@ app.get('/api/ssh/status', async (_req, res) => {
     await withSSH(async (ssh) => {
       await execSSH(ssh, 'echo "OK"');
     });
+    const cap = getCachedSftpCapability(getCurrentSshKey());
     res.json({
       connected: true,
       host: globalSshConfig.sshHost,
       user: globalSshConfig.sshUser,
+      sftpSupported: cap ? cap.supported : null,
+      transportMode: cap ? (cap.supported ? 'sftp' : 'base64-chunked') : 'auto',
     });
   } catch {
     res.json({ connected: false });
@@ -184,6 +823,7 @@ app.post('/api/ssh/connect', async (req, res) => {
       sshUser: user,
       sshPass: String(sshPass ?? ''),
     };
+    clearSftpCapabilityCache(getCurrentSshKey());
 
     let hostname = host;
     let scriptDirExists = true;
@@ -200,21 +840,30 @@ app.post('/api/ssh/connect', async (req, res) => {
       slurmAvailable = result.out.includes('SLURM_OK');
     });
 
+    // Proactively detect SFTP capability on an isolated probe connection so bastions
+    // without SFTP immediately cache fallback to verified chunked Base64 (0 ms penalty later).
+    const sftpCap = await ensureSftpCapability(true);
+
     res.json({
       success: true,
       message: 'SSH 连接已建立',
       hostname,
       scriptDirExists,
       slurmAvailable,
+      sftpSupported: sftpCap.supported,
+      transportMode: sftpCap.supported ? 'sftp' : 'base64-chunked',
+      sftpReason: sftpCap.reason,
     });
   } catch (error: any) {
     globalSshConfig = null;
+    clearSftpCapabilityCache();
     res.status(500).json({ success: false, message: error.message || 'SSH 连接失败' });
   }
 });
 
 app.post('/api/ssh/disconnect', (_req, res) => {
   globalSshConfig = null;
+  clearSftpCapabilityCache();
   res.json({ success: true, message: 'SSH 连接已断开' });
 });
 
@@ -257,11 +906,15 @@ app.post('/api/submit', async (req, res) => {
       antibodyType: (t.antibodyType === 'VHH' ? 'VHH' : 'VHVL') as AntibodyType,
     }));
 
-    const orderedPrefixes = validatedTargets.map((t) => t.prefix);
-    const unifiedPipelineScript = generateUnifiedPipelineScript(toolchain);
+    const orderedTargets = validatedTargets.map((t) => ({
+      prefix: t.prefix,
+      antibodyType: t.antibodyType,
+    }));
+    const vhhPipelineScript = generatePipelineScriptForModality(toolchain, 'VHH');
+    const vhvlPipelineScript = generatePipelineScriptForModality(toolchain, 'VHVL');
     const batchDispatcherScript = generateBatchDispatcherScript(
       batchPath,
-      orderedPrefixes,
+      orderedTargets,
       toolchain.cooldownSeconds ?? 15
     );
 
@@ -271,6 +924,10 @@ app.post('/api/submit', async (req, res) => {
       scheduleMode: 'sequential',
       cooldownSeconds: toolchain.cooldownSeconds ?? 15,
       scriptDir: toolchain.scriptDir,
+      pipelineScripts: {
+        VHH: 'run_ultimate_pipeline_full_VHH.sh',
+        VHVL: 'run_ultimate_pipeline_full_VHVL.sh',
+      },
       targets: validatedTargets.map((t, idx) => ({
         order: idx + 1,
         prefix: t.prefix,
@@ -289,9 +946,10 @@ app.post('/api/submit', async (req, res) => {
         throw new Error(`创建远程目录失败: ${mkdirRes.errOut || '权限不足或路径不存在'}`);
       }
 
-      // Upload manifest and unified scripts
+      // Upload manifest, dual modality main scripts (VHH & VHVL), and single sequential dispatcher
       await uploadContentViaSsh(ssh, `${batchPath}/batch_manifest.json`, JSON.stringify(manifest, null, 2));
-      await uploadContentViaSsh(ssh, `${batchPath}/run_ultimate_pipeline_full.sh`, unifiedPipelineScript);
+      await uploadContentViaSsh(ssh, `${batchPath}/run_ultimate_pipeline_full_VHH.sh`, vhhPipelineScript);
+      await uploadContentViaSsh(ssh, `${batchPath}/run_ultimate_pipeline_full_VHVL.sh`, vhvlPipelineScript);
       await uploadContentViaSsh(ssh, `${batchPath}/batch_run_all.sh`, batchDispatcherScript);
 
       // Upload each target .txt, per-target pipeline.env, optional mandatory sites & selected sites
@@ -322,12 +980,12 @@ app.post('/api/submit', async (req, res) => {
 
       await execSSH(
         ssh,
-        `chmod +x ${bashQuote(`${batchPath}/batch_run_all.sh`)} ${bashQuote(`${batchPath}/run_ultimate_pipeline_full.sh`)}`
+        `chmod +x ${bashQuote(`${batchPath}/batch_run_all.sh`)} ${bashQuote(`${batchPath}/run_ultimate_pipeline_full_VHH.sh`)} ${bashQuote(`${batchPath}/run_ultimate_pipeline_full_VHVL.sh`)}`
       );
 
-      // Launch strictly sequential batch dispatcher in background via nohup
-      const launchCmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} > ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null &`;
-      const launchRes = await execSSH(ssh, launchCmd);
+      // Launch strictly sequential batch dispatcher in background (detached via setsid/nohup) and verify startup
+      const launchCmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} > ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null & BPID=$!; sleep 0.3; if kill -0 "$BPID" 2>/dev/null; then echo "LAUNCH_OK:$BPID"; else echo "LAUNCH_EXITED"; fi`;
+      const launchRes = await execSSH(ssh, launchCmd, undefined, 20000);
       if (launchRes.code !== 0) {
         throw new Error(`启动远程批处理脚本失败: ${launchRes.errOut}`);
       }
@@ -398,7 +1056,9 @@ if [ -d ${bashQuote(jobsRoot)} ]; then
       has_dream=0; [ -s "$tdir/\${prefix}_top_dreamteam_report.csv" ] && has_dream=1
       latest_log=$(ls -1t "$tdir/\${prefix}_logs"/pipeline_audit_trail_*.log 2>/dev/null | head -n 1 || true)
       latest_log_name=$(basename "$latest_log" 2>/dev/null || true)
-      echo "TARGET|$b|$prefix|$ab_type|$head_base|$s1_started|$s1_done|$s2_started|$s2_done|$s3_started|$s3_done|$s4a_done|$s4b_done|$s4c_done|$has_docx|$has_fasta|$has_dash|$has_dream|$latest_log_name"
+      t_state=""
+      [ -f "$tdir/.target_state" ] && t_state=$(head -n 1 "$tdir/.target_state" 2>/dev/null | tr -d '|\\r\\n' || true)
+      echo "TARGET|$b|$prefix|$ab_type|$head_base|$s1_started|$s1_done|$s2_started|$s2_done|$s3_started|$s3_done|$s4a_done|$s4b_done|$s4c_done|$has_docx|$has_fasta|$has_dash|$has_dream|$latest_log_name|$t_state"
     done
   done
 fi
@@ -492,6 +1152,7 @@ fi
           hasDash,
           hasDream,
           latestLogFile,
+          targetStateRaw = '',
         ] = parts;
 
         const batch = batchesMap.get(batchId);
@@ -508,26 +1169,36 @@ fi
         let slurmFoldRunning = 0;
         let slurmFoldPending = 0;
 
+        const tokenEsc = targetIdToken ? escapeRegExp(targetIdToken) : '';
+        const msaRegex = tokenEsc ? new RegExp(`^AF3MSA_(?:.*_)?${tokenEsc}(?:_|$)`) : null;
+        const foldRegex = tokenEsc ? new RegExp(`^AF3Fold_(?:.*_)?${tokenEsc}(?:_|$)`) : null;
+
         for (const sj of slurmJobs) {
-          if (targetIdToken && sj.name.includes(targetIdToken)) {
-            if (sj.name.startsWith('AF3MSA_')) {
-              if (sj.state === 'R') slurmMsaRunning += 1;
-              else slurmMsaPending += 1;
-            } else if (sj.name.startsWith('AF3Fold_')) {
-              if (sj.state === 'R') slurmFoldRunning += 1;
-              else slurmFoldPending += 1;
-            }
+          const isSlurmRunning = sj.state === 'R' || sj.state === 'CG';
+          if (msaRegex && msaRegex.test(sj.name)) {
+            if (isSlurmRunning) slurmMsaRunning += 1;
+            else slurmMsaPending += 1;
+          } else if (foldRegex && foldRegex.test(sj.name)) {
+            if (isSlurmRunning) slurmFoldRunning += 1;
+            else slurmFoldPending += 1;
           }
         }
 
-        const isTargetProcActive = psLines.some((p) => p.includes(prefix) && p.includes(batchId));
+        const batchPathMarker = `/jobs/${batchId}/`;
+        const prefixBoundaryRe = new RegExp(`(?:^|\\s|["'])${escapeRegExp(prefix)}(?:$|\\s|["'])`);
+        const isTargetProcActive = psLines.some(
+          (p) =>
+            p.includes(batchPathMarker) &&
+            p.includes('run_ultimate_pipeline_full') &&
+            prefixBoundaryRe.test(p)
+        );
         const hasSlurmActive = slurmMsaRunning + slurmMsaPending + slurmFoldRunning + slurmFoldPending > 0;
         const isCompleted = hasDocx === '1';
 
         const s1Ok = s1Done === '1';
         const s2Ok = s2Done === '1';
         const s3Ok = s3Done === '1';
-        const s4Ok = s4cDone === '1';
+        const s4Ok = s4aDone === '1' && s4bDone === '1' && s4cDone === '1';
         const s5Ok = isCompleted;
 
         let currentStage = 0;
@@ -538,16 +1209,18 @@ fi
         else if (s1Ok) currentStage = 2;
         else if (s1Started === '1' || isTargetProcActive || hasSlurmActive) currentStage = 1;
 
+        const targetStateFailed = targetStateRaw.startsWith('FAILED');
+
         let status: TargetJobStatus['status'] = 'Pending';
         if (isCompleted) {
           status = 'Completed';
         } else if (isTargetProcActive || hasSlurmActive) {
           status = 'Running';
-        } else if (batch.batchRunning && currentStage === 0) {
-          status = 'Queued';
-        } else if (currentStage > 0 || s1Started === '1' || s2Started === '1' || s3Started === '1') {
-          status = 'Failed/Stopped';
-        } else if (!batch.batchRunning) {
+        } else if (batch.batchRunning) {
+          // If the sequential runner is active, targets explicitly marked FAILED earlier stay Failed/Stopped,
+          // while remaining targets (even with partial checkpoints from an earlier interrupted run) are Queued.
+          status = targetStateFailed ? 'Failed/Stopped' : 'Queued';
+        } else {
           status = 'Failed/Stopped';
         }
 
@@ -657,7 +1330,21 @@ app.post('/api/jobs/:batchId/resume', async (req, res) => {
     const batchPath = `${safeRemoteBase}/jobs/${batchId}`;
     const safeTarget = targetPrefix ? assertSafeIdentifier(targetPrefix, 'targetPrefix') : null;
 
+    let conflictError = false;
+
     await withSSH(async (ssh) => {
+      // Prevent launching a duplicate batch_run_all.sh while the batch runner is already active
+      const activeCheck = await execSSH(
+        ssh,
+        `ps -u "$USER" -o args= 2>/dev/null | grep -F ${bashQuote(`/jobs/${batchId}/batch_run_all.sh`)} | grep -v grep || true`,
+        undefined,
+        15000
+      );
+      if (activeCheck.out.trim()) {
+        conflictError = true;
+        return;
+      }
+
       if (safeTarget) {
         const targetDir = `${batchPath}/Targets/${safeTarget}`;
 
@@ -670,6 +1357,9 @@ app.post('/api/jobs/:batchId/resume', async (req, res) => {
           );
           await uploadContentViaSsh(ssh, `${targetDir}/pipeline.env`, envText);
         }
+
+        // Clear previous FAILED state marker before relaunching
+        await execSSH(ssh, `rm -f ${bashQuote(`${targetDir}/.target_state`)}`, undefined, 15000);
 
         // Clean only anchors for fromStage and downstream stages, preserving upstream AF3 cache!
         const stageNum = Number(fromStage);
@@ -723,13 +1413,28 @@ app.post('/api/jobs/:batchId/resume', async (req, res) => {
           }
         }
 
-        const cmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} ${bashQuote(safeTarget)} >> ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null &`;
-        await execSSH(ssh, cmd);
+        const cmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} ${bashQuote(safeTarget)} >> ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null & sleep 0.25`;
+        await execSSH(ssh, cmd, undefined, 20000);
+        invalidateWordPreviewCache(batchId, safeTarget);
       } else {
-        const cmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} >> ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null &`;
-        await execSSH(ssh, cmd);
+        // Clear stale FAILED state markers across unfinished targets before batch-level resume
+        await execSSH(
+          ssh,
+          `rm -f ${bashQuote(`${batchPath}/Targets`)}/*/.target_state 2>/dev/null || true`,
+          undefined,
+          15000
+        );
+        const cmd = `nohup bash ${bashQuote(`${batchPath}/batch_run_all.sh`)} >> ${bashQuote(`${batchPath}/logs/batch_run.log`)} 2>&1 < /dev/null & sleep 0.25`;
+        await execSSH(ssh, cmd, undefined, 20000);
+        invalidateWordPreviewCache(batchId);
       }
     });
+
+    if (conflictError) {
+      return res.status(409).json({
+        error: '该批次的顺序调度器当前正在运行中，为防止并发争抢 GPU 请先停止当前任务或等待其结束后再续跑/重跑。',
+      });
+    }
 
     res.json({ success: true });
   } catch (error: any) {
@@ -800,10 +1505,26 @@ app.delete('/api/jobs/:batchId/delete', async (req, res) => {
     const safeRemoteBase = assertSafeRemotePath(req.body?.remoteBasePath || '', 'remoteBasePath');
     const batchPath = `${safeRemoteBase}/jobs/${batchId}`;
 
+    const cleanupAndDelete = `
+pkill -f ${bashQuote(`/jobs/${batchId}/`)} 2>/dev/null || true
+if [ -d ${bashQuote(`${batchPath}/Targets`)} ]; then
+  for f in ${bashQuote(`${batchPath}/Targets`)}/*.txt; do
+    [ -e "$f" ] || continue
+    head_base=$(grep -m1 " VH" "$f" 2>/dev/null | awk '{print $1}')
+    if [ -n "$head_base" ]; then
+      tid=$(echo "000000001_\${head_base}_Parental_Murine" | awk -F'_' '{print $2"_"$3}')
+      if [ -n "$tid" ]; then
+        squeue -h -u "$USER" -o "%i %j" 2>/dev/null | awk -v pat="$tid" '$2 ~ /^(AF3MSA_|AF3Fold_)/ && index($2, pat) > 0 {print $1}' | xargs -r scancel 2>/dev/null || true
+      fi
+    fi
+  done
+fi
+rm -rf ${bashQuote(batchPath)}
+`;
     await withSSH(async (ssh) => {
-      await execSSH(ssh, `pkill -f ${bashQuote(`/jobs/${batchId}/`)} 2>/dev/null || true`);
-      await execSSH(ssh, `rm -rf ${bashQuote(batchPath)}`);
+      await execSSH(ssh, cleanupAndDelete);
     });
+    invalidateWordPreviewCache(batchId);
     res.json({ success: true });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -816,10 +1537,26 @@ app.delete('/api/jobs/:batchId/delete/:targetName', async (req, res) => {
     const targetName = assertSafeIdentifier(req.params.targetName, 'targetName');
     const safeRemoteBase = assertSafeRemotePath(req.body?.remoteBasePath || '', 'remoteBasePath');
     const batchPath = `${safeRemoteBase}/jobs/${batchId}`;
+    const targetTxt = `${batchPath}/Targets/${targetName}.txt`;
 
+    const cleanupTarget = `
+pkill -f ${bashQuote(`${batchId}/Targets/${targetName}`)} 2>/dev/null || true
+pkill -f ${bashQuote(`input.txt ${targetName}`)} 2>/dev/null || true
+if [ -f ${bashQuote(targetTxt)} ]; then
+  head_base=$(grep -m1 " VH" ${bashQuote(targetTxt)} 2>/dev/null | awk '{print $1}')
+  if [ -n "$head_base" ]; then
+    tid=$(echo "000000001_\${head_base}_Parental_Murine" | awk -F'_' '{print $2"_"$3}')
+    if [ -n "$tid" ]; then
+      squeue -h -u "$USER" -o "%i %j" 2>/dev/null | awk -v pat="$tid" '$2 ~ /^(AF3MSA_|AF3Fold_)/ && index($2, pat) > 0 {print $1}' | xargs -r scancel 2>/dev/null || true
+    fi
+  fi
+fi
+rm -rf ${bashQuote(`${batchPath}/Targets/${targetName}`)} ${bashQuote(targetTxt)} ${bashQuote(`${batchPath}/Mutation/${targetName}_mutation_sites.txt`)}
+`;
     await withSSH(async (ssh) => {
-      await execSSH(ssh, `rm -rf ${bashQuote(`${batchPath}/Targets/${targetName}`)} ${bashQuote(`${batchPath}/Targets/${targetName}.txt`)} ${bashQuote(`${batchPath}/Mutation/${targetName}_mutation_sites.txt`)}`);
+      await execSSH(ssh, cleanupTarget);
     });
+    invalidateWordPreviewCache(batchId, targetName);
     res.json({ success: true });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -840,25 +1577,25 @@ app.get('/api/jobs/:batchId/results/:targetName', async (req, res) => {
     let reportTxt = '';
     let hasOrigBackup = false;
     let hasWordReport = false;
+    let availableStage3Pdbs: string[] = [];
 
     await withSSH(async (ssh) => {
-      const d1 = await execSSH(
+      // Use JumpServer-safe SFTP/chunked-Base64 reader for potentially multi-MB CSVs and reports
+      dashboardCsv = await readRemoteTextFileSafe(
         ssh,
-        `cat ${bashQuote(`${tdir}/${targetName}_ultimate_af3_full_report_dashboard.csv`)} 2>/dev/null || true`
+        `${tdir}/${targetName}_ultimate_af3_full_report_dashboard.csv`,
+        80 * 1024 * 1024
       );
-      dashboardCsv = d1.out;
-
-      const d2 = await execSSH(
+      dreamteamCsv = await readRemoteTextFileSafe(
         ssh,
-        `cat ${bashQuote(`${tdir}/${targetName}_top_dreamteam_report.csv`)} 2>/dev/null || true`
+        `${tdir}/${targetName}_top_dreamteam_report.csv`,
+        40 * 1024 * 1024
       );
-      dreamteamCsv = d2.out;
-
-      const d3 = await execSSH(
+      reportTxt = await readRemoteTextFileSafe(
         ssh,
-        `cat ${bashQuote(`${tdir}/stage1_antibody_analysis_report_final.txt`)} 2>/dev/null || true`
+        `${tdir}/stage1_antibody_analysis_report_final.txt`,
+        10 * 1024 * 1024
       );
-      reportTxt = d3.out;
 
       const d4 = await execSSH(
         ssh,
@@ -866,10 +1603,26 @@ app.get('/api/jobs/:batchId/results/:targetName', async (req, res) => {
       );
       hasOrigBackup = d4.out.includes('ORIG_OK');
       hasWordReport = d4.out.includes('DOCX_OK');
+
+      const d5 = await execSSH(
+        ssh,
+        `ls -1 ${bashQuote(`${tdir}/stage3_af3_final_pdb`)}/*.pdb 2>/dev/null | xargs -r -n1 basename || true`
+      );
+      availableStage3Pdbs = d5.out
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => /^[A-Za-z0-9._-]+\.pdb$/i.test(s));
     });
 
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ dashboardCsv, dreamteamCsv, reportTxt, hasOrigBackup, hasWordReport });
+    res.json({
+      dashboardCsv,
+      dreamteamCsv,
+      reportTxt,
+      hasOrigBackup,
+      hasWordReport,
+      availableStage3Pdbs,
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -945,12 +1698,14 @@ app.post('/api/jobs/:batchId/regenerate-word/:targetName', async (req, res) => {
         `[ -s ${bashQuote(outputDocxPath)} ] || { echo "ERROR: Word output file empty or missing" >&2; exit 1; }`,
       ].join(' && ');
 
-      const result = await execSSH(ssh, regenCmd);
+      const result = await execSSH(ssh, regenCmd, undefined, 180000);
       runOutput = `${result.out}\n${result.errOut}`.trim();
       if (result.code !== 0) {
         throw new Error(`重新生成 Word 报告失败 (code=${result.code}): ${runOutput.slice(-600)}`);
       }
     });
+
+    invalidateWordPreviewCache(batchId, targetName);
 
     res.json({
       success: true,
@@ -982,6 +1737,7 @@ app.post('/api/jobs/:batchId/restore-dreamteam/:targetName', async (req, res) =>
       await execSSH(ssh, `[ -s ${bashQuote(origFastaPath)} ] && cp ${bashQuote(origFastaPath)} ${bashQuote(fastaPath)} || true`);
     });
 
+    invalidateWordPreviewCache(batchId, targetName);
     res.json({ success: true });
   } catch (error: any) {
     res.status(500).json({ error: error.message || '恢复原始名单失败' });
@@ -1013,21 +1769,18 @@ app.get('/api/jobs/:batchId/download/:targetName', async (req, res) => {
           res.status(404).send('Word 报告尚未生成');
           return;
         }
+        const { buffer } = await readRemoteBinaryFile(ssh, targetFile, {
+          maxBytes: 150 * 1024 * 1024,
+          requireZip: true,
+        });
         res.setHeader('Content-Disposition', `attachment; filename="${targetName}_Humanization_Report.docx"`);
         res.setHeader(
           'Content-Type',
           'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         );
+        res.setHeader('Content-Length', String(buffer.length));
         res.setHeader('Cache-Control', 'no-store');
-        res.flushHeaders();
-        await new Promise<void>((resolve, reject) => {
-          ssh.exec(`cat ${bashQuote(targetFile)}`, (err, stream) => {
-            if (err) return reject(err);
-            stream.pipe(res);
-            stream.on('close', () => resolve());
-            stream.on('error', reject);
-          });
-        });
+        res.send(buffer);
         return;
       }
 
@@ -1042,55 +1795,79 @@ app.get('/api/jobs/:batchId/download/:targetName', async (req, res) => {
           res.status(404).send(`文件 ${fileName} 尚未生成`);
           return;
         }
+        const { buffer } = await readRemoteBinaryFile(ssh, csvFilePath, {
+          maxBytes: 100 * 1024 * 1024,
+        });
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Length', String(buffer.length));
         res.setHeader('Cache-Control', 'no-store');
-        res.flushHeaders();
-        await new Promise<void>((resolve, reject) => {
-          ssh.exec(`cat ${bashQuote(csvFilePath)}`, (err, stream) => {
-            if (err) return reject(err);
-            stream.pipe(res);
-            stream.on('close', () => resolve());
-            stream.on('error', reject);
-          });
-        });
+        res.send(buffer);
         return;
       }
 
       if (downloadType === 'fasta') {
         const fastaPath = `${tdir}/${targetName}_top_dreamteam_for_synthesis.fasta`;
+        const check = await execSSH(ssh, `[ -s ${bashQuote(fastaPath)} ] && echo "YES" || echo "NO"`);
+        if (check.out.trim() !== 'YES') {
+          res.status(404).send('FASTA 序列文件尚未生成');
+          return;
+        }
+        const { buffer } = await readRemoteBinaryFile(ssh, fastaPath, {
+          maxBytes: 50 * 1024 * 1024,
+        });
         res.setHeader('Content-Disposition', `attachment; filename="${targetName}_top_dreamteam_for_synthesis.fasta"`);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Length', String(buffer.length));
         res.setHeader('Cache-Control', 'no-store');
-        res.flushHeaders();
-        await new Promise<void>((resolve, reject) => {
-          ssh.exec(`cat ${bashQuote(fastaPath)}`, (err, stream) => {
-            if (err) return reject(err);
-            stream.pipe(res);
-            stream.on('close', () => resolve());
-            stream.on('error', reject);
-          });
-        });
+        res.send(buffer);
         return;
       }
 
-      const suffix = downloadType === 'all' ? 'all' : 'deliverables';
-      res.setHeader('Content-Disposition', `attachment; filename="${targetName}_${suffix}.tar.gz"`);
+      if (downloadType !== 'all') {
+        // JumpServer-safe verified deliverables bundle: pack to temp .tar.gz, gzip -t verify, pull via SFTP/chunked-Base64
+        const archiveBuf = await readRemoteArchiveViaTempFile(
+          ssh,
+          (tmpTar) =>
+            `cd ${bashQuote(tdir)} && LIST=$(mktemp) && trap 'rm -f "$LIST"' EXIT && find . -maxdepth 2 -type f \\( -name "*.docx" -o -name "*_dashboard.csv" -o -name "*_top_dreamteam*" -o -name "*_ultimate_af3_full_report.csv" -o -name "stage1_antibody_analysis_report_final.txt" -o -name "pipeline.env" \\) > "$LIST" && [ -s "$LIST" ] && tar -czf ${bashQuote(tmpTar)} -T "$LIST"`,
+          180 * 1024 * 1024
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${targetName}_deliverables.tar.gz"`);
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Length', String(archiveBuf.length));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(archiveBuf);
+        return;
+      }
+
+      res.setHeader('Content-Disposition', `attachment; filename="${targetName}_all.tar.gz"`);
       res.setHeader('Content-Type', 'application/gzip');
       res.setHeader('Cache-Control', 'no-store');
       res.flushHeaders();
 
-      const tarCmd =
-        downloadType === 'all'
-          ? `cd ${bashQuote(tdir)} && tar -czf - .`
-          : `cd ${bashQuote(tdir)} && LIST=$(mktemp) && find . -maxdepth 2 -type f \\( -name "*.docx" -o -name "*_dashboard.csv" -o -name "*_top_dreamteam*" -o -name "*_ultimate_af3_full_report.csv" -o -name "pipeline.env" \\) > "$LIST" && tar -czf - -T "$LIST" && rm -f "$LIST"`;
+      const tarCmd = `cd ${bashQuote(tdir)} && tar -czf - .`;
 
       await new Promise<void>((resolve, reject) => {
         ssh.exec(tarCmd, (err, stream) => {
           if (err) return reject(err);
+          stream.stderr.resume();
+          const onClientClose = () => {
+            try {
+              stream.close();
+            } catch {
+              // ignore
+            }
+          };
+          req.on('close', onClientClose);
           stream.pipe(res);
-          stream.on('close', () => resolve());
-          stream.on('error', reject);
+          stream.on('close', () => {
+            req.off('close', onClientClose);
+            resolve();
+          });
+          stream.on('error', (streamErr: Error) => {
+            req.off('close', onClientClose);
+            reject(streamErr);
+          });
         });
       });
     });
@@ -1115,23 +1892,49 @@ app.get('/api/jobs/:batchId/download', async (req, res) => {
         return;
       }
 
-      const suffix = downloadType === 'all' ? 'all' : 'deliverables';
-      res.setHeader('Content-Disposition', `attachment; filename="${batchId}_${suffix}.tar.gz"`);
+      if (downloadType !== 'all') {
+        const archiveBuf = await readRemoteArchiveViaTempFile(
+          ssh,
+          (tmpTar) =>
+            `cd ${bashQuote(batchPath)} && LIST=$(mktemp) && trap 'rm -f "$LIST"' EXIT && find . -maxdepth 3 -type f \\( -name "*.docx" -o -name "*_top_dreamteam_for_synthesis.fasta" -o -name "*_top_dreamteam_report.csv" -o -name "*_dashboard.csv" -o -name "stage1_antibody_analysis_report_final.txt" -o -name "batch_manifest.json" \\) > "$LIST" && [ -s "$LIST" ] && tar -czf ${bashQuote(tmpTar)} -T "$LIST"`,
+          220 * 1024 * 1024
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${batchId}_deliverables.tar.gz"`);
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Length', String(archiveBuf.length));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(archiveBuf);
+        return;
+      }
+
+      res.setHeader('Content-Disposition', `attachment; filename="${batchId}_all.tar.gz"`);
       res.setHeader('Content-Type', 'application/gzip');
       res.setHeader('Cache-Control', 'no-store');
       res.flushHeaders();
 
-      const tarCmd =
-        downloadType === 'all'
-          ? `cd ${bashQuote(batchPath)} && tar -czf - .`
-          : `cd ${bashQuote(batchPath)} && LIST=$(mktemp) && find . -maxdepth 3 -type f \\( -name "*.docx" -o -name "*_top_dreamteam_for_synthesis.fasta" -o -name "*_top_dreamteam_report.csv" -o -name "*_dashboard.csv" -o -name "batch_manifest.json" \\) > "$LIST" && tar -czf - -T "$LIST" && rm -f "$LIST"`;
+      const tarCmd = `cd ${bashQuote(batchPath)} && tar -czf - .`;
 
       await new Promise<void>((resolve, reject) => {
         ssh.exec(tarCmd, (err, stream) => {
           if (err) return reject(err);
+          stream.stderr.resume();
+          const onClientClose = () => {
+            try {
+              stream.close();
+            } catch {
+              // ignore
+            }
+          };
+          req.on('close', onClientClose);
           stream.pipe(res);
-          stream.on('close', () => resolve());
-          stream.on('error', reject);
+          stream.on('close', () => {
+            req.off('close', onClientClose);
+            resolve();
+          });
+          stream.on('error', (streamErr: Error) => {
+            req.off('close', onClientClose);
+            reject(streamErr);
+          });
         });
       });
     });
@@ -1151,8 +1954,42 @@ function sanitizePdbFilename(raw?: string): string | null {
   return base;
 }
 
+// Serve extracted Word embedded figures as lightweight binary assets (avoids multi-MB base64 JSON payloads)
+app.get('/api/word-media/:mediaKey', (req, res) => {
+  const asset = getWordMediaAsset(String(req.params.mediaKey || ''));
+  if (!asset) {
+    return res.status(404).send('Figure not found or expired — click Refresh Preview');
+  }
+  res.setHeader('Content-Type', asset.mime);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(asset.buffer);
+});
+
+// Direct local .docx preview upload (up to 60 MB, binary stream, zero disk persistence)
+app.post(
+  '/api/word-preview/upload',
+  express.raw({ type: '*/*', limit: '60mb' }),
+  async (req, res) => {
+    try {
+      const rawBuf = req.body;
+      if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 32) {
+        return res.status(400).json({ error: '无效的 .docx 文件内容' });
+      }
+      const rawName = String(req.headers['x-file-name'] || 'Uploaded_Report.docx');
+      const safeName = decodeURIComponent(rawName).replace(/[/\\]/g, '').slice(0, 180) || 'Uploaded_Report.docx';
+      const doc = await parseDocxBuffer(rawBuf, safeName);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(doc);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || '本地 Word 报告解析失败' });
+    }
+  }
+);
+
 app.get('/api/jobs/:batchId/word-preview/:targetName', async (req, res) => {
   try {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const batchId = assertSafeIdentifier(req.params.batchId, 'batchId');
     const targetName = assertSafeIdentifier(req.params.targetName, 'targetName');
     const safeRemoteBase = assertSafeRemotePath(String(req.query.remoteBasePath || ''), 'remoteBasePath');
@@ -1161,28 +1998,60 @@ app.get('/api/jobs/:batchId/word-preview/:targetName', async (req, res) => {
     const primary = `${tdir}/${targetName}_Humanization_Report.docx`;
     const fallback = `${tdir}/${targetName}_antibody_humanization_report.docx`;
 
-    let b64 = '';
+    let buf: Buffer = Buffer.alloc(0);
     let resolvedFileName = `${targetName}_Humanization_Report.docx`;
+    let cachedDoc: any = null;
+    let cacheKey = '';
 
     await withSSH(async (ssh) => {
       const check = await execSSH(
         ssh,
-        `if [ -s ${bashQuote(primary)} ]; then echo ${bashQuote(primary)}; elif [ -s ${bashQuote(fallback)} ]; then echo ${bashQuote(fallback)}; fi`
+        `if [ -s ${bashQuote(primary)} ]; then echo ${bashQuote(primary)}; elif [ -s ${bashQuote(fallback)} ]; then echo ${bashQuote(fallback)}; fi`,
+        undefined,
+        15000
       );
       const targetFile = check.out.trim();
       if (!targetFile) {
         throw new Error('WORD_NOT_FOUND');
       }
       resolvedFileName = path.posix.basename(targetFile);
-      const readRes = await execSSH(ssh, `base64 ${bashQuote(targetFile)} | tr -d '\\n'`);
-      if (readRes.code !== 0 || !readRes.out.trim()) {
-        throw new Error('读取远程 Word 报告失败');
+
+      // Quick stat check to hit parsed preview cache when remote file hasn't changed
+      const statRes = await execSSH(
+        ssh,
+        `stat -c '%s %Y' ${bashQuote(targetFile)} 2>/dev/null || echo ""`,
+        undefined,
+        15000
+      );
+      const statSig = statRes.out.trim();
+      if (statSig) {
+        cacheKey = `${batchId}:${targetName}:${resolvedFileName}:${statSig}`;
+        const hit = getCachedRemoteWordPreview(cacheKey);
+        if (hit) {
+          cachedDoc = hit;
+          return;
+        }
       }
-      b64 = readRes.out.trim();
+
+      const transfer = await readRemoteBinaryFile(ssh, targetFile, {
+        maxBytes: 60 * 1024 * 1024,
+        requireZip: true,
+      });
+      buf = transfer.buffer;
+      if (!cacheKey) {
+        cacheKey = `${batchId}:${targetName}:${resolvedFileName}:${transfer.size}:${transfer.mtime}`;
+      }
     });
 
-    const buf = Buffer.from(b64, 'base64');
+    if (cachedDoc) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(cachedDoc);
+    }
+
     const doc = await parseDocxBuffer(buf, resolvedFileName);
+    if (cacheKey) {
+      setCachedRemoteWordPreview(cacheKey, doc);
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json(doc);
   } catch (error: any) {
@@ -1268,13 +2137,12 @@ app.get('/api/jobs/:batchId/pdb/:targetName', async (req, res) => {
       candidateFile = safeCBase;
       sourceStage = cStage;
 
-      const pRead = await execSSH(ssh, `cat ${bashQuote(`${tdir}/${pStage}/${safePBase}`)}`);
-      parentalPdb = pRead.out;
+      // Use JumpServer-safe SFTP/chunked-Base64 reader so multi-hundred-KB PDB files never get truncated
+      parentalPdb = await readRemoteTextFileSafe(ssh, `${tdir}/${pStage}/${safePBase}`, 20 * 1024 * 1024);
       if (pStage === cStage && safePBase === safeCBase) {
         candidatePdb = parentalPdb;
       } else {
-        const cRead = await execSSH(ssh, `cat ${bashQuote(`${tdir}/${cStage}/${safeCBase}`)}`);
-        candidatePdb = cRead.out;
+        candidatePdb = await readRemoteTextFileSafe(ssh, `${tdir}/${cStage}/${safeCBase}`, 20 * 1024 * 1024);
       }
     });
 
@@ -1292,11 +2160,43 @@ app.get('/api/jobs/:batchId/pdb/:targetName', async (req, res) => {
   }
 });
 
-// ==================== Built-in Demo Dataset (0001_TS607_Ab18_Mask_VH3_VL3) ====================
+// ==================== Dual Built-in Real Stage 3 Demo Datasets (VHVL & VHH) ====================
 
-const DEMO_TARGET_PREFIX = '0001_TS607_Ab18_Mask_VH3_VL3';
-const DEMO_TARGET_DIR = path.resolve(serverDir, 'demo_data', DEMO_TARGET_PREFIX);
-const DEMO_PDB_DIR = path.resolve(DEMO_TARGET_DIR, 'stage1_af3_final_pdb');
+type DemoKey = 'vhvl' | 'vhh';
+
+interface DemoDatasetConfig {
+  key: DemoKey;
+  targetPrefix: string;
+  antibodyType: AntibodyType;
+  label: string;
+  dir: string;
+  pdbDir: string;
+}
+
+const DEMO_DATASETS: Record<DemoKey, DemoDatasetConfig> = {
+  vhvl: {
+    key: 'vhvl',
+    targetPrefix: '0002_TS607_S13_Mask_VH3_VL3',
+    antibodyType: 'VHVL',
+    label: 'VHVL · 0002_TS607_S13 (258 variants)',
+    dir: path.resolve(serverDir, 'demo_data', '0002_TS607_S13_Mask_VH3_VL3'),
+    pdbDir: path.resolve(serverDir, 'demo_data', '0002_TS607_S13_Mask_VH3_VL3', 'stage3_af3_final_pdb'),
+  },
+  vhh: {
+    key: 'vhh',
+    targetPrefix: '0003_CM18_Mask_VH3_VL0',
+    antibodyType: 'VHH',
+    label: 'VHH · 0003_CM18 (92 variants)',
+    dir: path.resolve(serverDir, 'demo_data', '0003_CM18_Mask_VH3_VL0'),
+    pdbDir: path.resolve(serverDir, 'demo_data', '0003_CM18_Mask_VH3_VL0', 'stage3_af3_final_pdb'),
+  },
+};
+
+function resolveDemoDataset(rawKey?: unknown): DemoDatasetConfig {
+  const k = String(rawKey || 'vhvl').toLowerCase();
+  if (k === 'vhh') return DEMO_DATASETS.vhh;
+  return DEMO_DATASETS.vhvl;
+}
 
 function readConfinedFile(baseDir: string, fileName: string): Buffer | null {
   if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
@@ -1308,40 +2208,48 @@ function readConfinedFile(baseDir: string, fileName: string): Buffer | null {
   return fs.readFileSync(resolved);
 }
 
-app.get('/api/demo/results', (_req, res) => {
+app.get('/api/demo/results', (req, res) => {
   try {
-    if (!fs.existsSync(DEMO_TARGET_DIR)) {
-      return res.status(404).json({ error: '内置示例数据集未就绪' });
+    const ds = resolveDemoDataset(req.query.demo);
+    if (!fs.existsSync(ds.dir)) {
+      return res.status(404).json({ error: `内置示例数据集未就绪: ${ds.targetPrefix}` });
     }
-    const dreamteamBuf = readConfinedFile(DEMO_TARGET_DIR, `${DEMO_TARGET_PREFIX}_top_dreamteam_report.csv`);
+    const dreamteamBuf = readConfinedFile(ds.dir, `${ds.targetPrefix}_top_dreamteam_report.csv`);
     const dashboardBuf = readConfinedFile(
-      DEMO_TARGET_DIR,
-      `${DEMO_TARGET_PREFIX}_ultimate_af3_full_report_dashboard.csv`
+      ds.dir,
+      `${ds.targetPrefix}_ultimate_af3_full_report_dashboard.csv`
     );
-    const reportBuf = readConfinedFile(DEMO_TARGET_DIR, 'stage1_antibody_analysis_report_final.txt');
-    const hasWordReport = fs.existsSync(
-      path.resolve(DEMO_TARGET_DIR, `${DEMO_TARGET_PREFIX}_Humanization_Report.docx`)
-    );
+    const reportBuf = readConfinedFile(ds.dir, 'stage1_antibody_analysis_report_final.txt');
+    const hasWordReport = fs.existsSync(path.resolve(ds.dir, `${ds.targetPrefix}_Humanization_Report.docx`));
+    const availableStage3Pdbs = fs.existsSync(ds.pdbDir)
+      ? fs
+          .readdirSync(ds.pdbDir)
+          .filter((f) => /^[A-Za-z0-9._-]+\.pdb$/i.test(f))
+          .sort()
+      : [];
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      targetPrefix: DEMO_TARGET_PREFIX,
-      antibodyType: 'VHVL',
+      demoKey: ds.key,
+      targetPrefix: ds.targetPrefix,
+      antibodyType: ds.antibodyType,
       dreamteamCsv: dreamteamBuf ? dreamteamBuf.toString('utf-8') : '',
       dashboardCsv: dashboardBuf ? dashboardBuf.toString('utf-8') : '',
       reportTxt: reportBuf ? reportBuf.toString('utf-8') : '',
       hasOrigBackup: false,
       hasWordReport,
+      availableStage3Pdbs,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message || '加载示例数据失败' });
   }
 });
 
-app.get('/api/demo/word-preview', async (_req, res) => {
+app.get('/api/demo/word-preview', async (req, res) => {
   try {
-    const fileName = `${DEMO_TARGET_PREFIX}_Humanization_Report.docx`;
-    const buf = readConfinedFile(DEMO_TARGET_DIR, fileName);
+    const ds = resolveDemoDataset(req.query.demo);
+    const fileName = `${ds.targetPrefix}_Humanization_Report.docx`;
+    const buf = readConfinedFile(ds.dir, fileName);
     if (!buf) {
       return res.status(404).json({ error: '示例 Word 报告不存在' });
     }
@@ -1355,18 +2263,21 @@ app.get('/api/demo/word-preview', async (_req, res) => {
 
 app.get('/api/demo/pdb', (req, res) => {
   try {
-    if (!fs.existsSync(DEMO_PDB_DIR)) {
-      return res.status(404).json({ error: '示例 PDB 目录不存在' });
+    const ds = resolveDemoDataset(req.query.demo);
+    if (!fs.existsSync(ds.pdbDir)) {
+      return res.status(404).json({ error: '示例 Stage 3 PDB 目录不存在' });
     }
     const availableFiles = fs
-      .readdirSync(DEMO_PDB_DIR)
+      .readdirSync(ds.pdbDir)
       .filter((f) => /^[A-Za-z0-9._-]+\.pdb$/i.test(f))
       .sort();
 
+    // Always anchor onto 000000001_*_Parental_Murine.pdb
     const parentalFile =
-      availableFiles.find((f) => f.includes('Parental_Murine')) || availableFiles[0];
+      availableFiles.find((f) => f.startsWith('000000001_') || f.includes('Parental_Murine')) ||
+      availableFiles[0];
     if (!parentalFile) {
-      return res.status(404).json({ error: '示例目录中无可用 PDB 文件' });
+      return res.status(404).json({ error: '示例 Stage 3 目录中无可用 PDB 文件' });
     }
 
     const reqPredict = sanitizePdbFilename(String(req.query.predictFile || ''));
@@ -1377,49 +2288,50 @@ app.get('/api/demo/pdb', (req, res) => {
     let isApproximateDemo = false;
     let demoNote = '';
 
-    // 1. Exact filename match
+    // 1. Exact Stage 3 filename match
     if (reqPredict && availableFiles.includes(reqPredict)) {
       candidateFile = reqPredict;
     }
-    // 2. CleanNo prefix match
+    // 2. Exact CleanNo prefix match (e.g. 000000014_... or 000000024_...)
     if (!candidateFile && reqCleanNo) {
       candidateFile = availableFiles.find((f) => f.startsWith(`${reqCleanNo}_`));
     }
-    // 3. Name match (e.g. Parental_Murine or Humanized_Original)
+    // 3. Exact Baseline match (0001 Parental or 0002 Humanized Original)
     if (!candidateFile && reqName) {
-      if (reqName.endsWith('Parental_Murine')) {
+      if (reqCleanNo === '000000001' || reqName.endsWith('Parental_Murine')) {
         candidateFile = parentalFile;
-      } else if (reqName.endsWith('VH_Humanized_Original_VL_Humanized_Original')) {
-        candidateFile = availableFiles.find((f) =>
-          f.includes('VH_Humanized_Original_VL_Humanized_Original')
+      } else if (
+        reqCleanNo === '000000002' ||
+        reqName.endsWith('VH_Humanized_Original_VL_Humanized_Original') ||
+        reqName.endsWith('Humanized_Original')
+      ) {
+        candidateFile = availableFiles.find(
+          (f) => f.startsWith('000000002_') || f.includes('Humanized_Original')
         );
       }
     }
-    // 4. Demo fallback for Stage 3 multi-point Dreamteam variants (result.zip only packed stage1_af3_final_pdb)
+    // 4. Transparent Stage 3 proxy fallback only for unbundled rows in the demo archive
     if (!candidateFile) {
       isApproximateDemo = true;
-      // Pick best shared back-mutation PDB from Stage 1 (e.g., A97L or L45F or I2V)
       const mutTokens = reqName.match(/[A-Z]\d+[A-Z]/g) || [];
-      for (const tok of ['A97L', 'L45F', 'G49A', 'I2V', ...mutTokens]) {
-        const hit = availableFiles.find((f) => f.includes(`_${tok}_`) || f.includes(`_${tok}.pdb`));
-        if (hit) {
-          candidateFile = hit;
-          break;
+      let bestFile: string | undefined;
+      let bestOverlap = -1;
+      for (const f of availableFiles) {
+        if (f === parentalFile || f.startsWith('000000002_')) continue;
+        const overlap = mutTokens.reduce((acc, tok) => acc + (f.includes(`_${tok}_`) || f.includes(`_${tok}.pdb`) ? 1 : 0), 0);
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          bestFile = f;
         }
       }
-      if (!candidateFile) {
-        candidateFile =
-          availableFiles.find((f) => f.includes('VH_A97L')) ||
-          availableFiles.find((f) => f.includes('Humanized_Original')) ||
-          parentalFile;
-      }
-      demoNote = `Demo Mode: 示例压缩包仅包含 Stage 1 单点突变 PDB，当前以共享核心回复突变（${candidateFile}）展示叠合效果；连接远程 HPC 服务器时将自动加载 Stage 3 精确多点突变 PDB。`;
+      candidateFile = bestFile || availableFiles.find((f) => f !== parentalFile) || parentalFile;
+      demoNote = `Demo 精简示例包内共随附 ${availableFiles.length} 个真实 Stage 3 PDB（带 "S3 PDB" 徽标的候选可 100% 精确加载）；当前变体以共享最多回复突变的同批 Stage 3 结构（${candidateFile}）近似预览，连接远程 HPC 时将自动精确加载全部变体的 Stage 3 PDB。`;
     }
 
-    const pBuf = readConfinedFile(DEMO_PDB_DIR, parentalFile);
-    const cBuf = readConfinedFile(DEMO_PDB_DIR, candidateFile);
+    const pBuf = readConfinedFile(ds.pdbDir, parentalFile);
+    const cBuf = readConfinedFile(ds.pdbDir, candidateFile);
     if (!pBuf || !cBuf) {
-      return res.status(404).json({ error: '读取示例 PDB 文件失败' });
+      return res.status(404).json({ error: '读取示例 Stage 3 PDB 文件失败' });
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -1428,7 +2340,7 @@ app.get('/api/demo/pdb', (req, res) => {
       candidatePdb: cBuf.toString('utf-8'),
       parentalFile,
       candidateFile,
-      sourceStage: 'stage1_af3_final_pdb',
+      sourceStage: 'stage3_af3_final_pdb',
       isApproximateDemo,
       demoNote,
     });
@@ -1439,22 +2351,23 @@ app.get('/api/demo/pdb', (req, res) => {
 
 app.get('/api/demo/download/:type', (req, res) => {
   try {
+    const ds = resolveDemoDataset(req.query.demo);
     const fileType = String(req.params.type || '');
     const map: Record<string, { fileName: string; contentType: string }> = {
       docx: {
-        fileName: `${DEMO_TARGET_PREFIX}_Humanization_Report.docx`,
+        fileName: `${ds.targetPrefix}_Humanization_Report.docx`,
         contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       },
       dreamteam_csv: {
-        fileName: `${DEMO_TARGET_PREFIX}_top_dreamteam_report.csv`,
+        fileName: `${ds.targetPrefix}_top_dreamteam_report.csv`,
         contentType: 'text/csv; charset=utf-8',
       },
       dashboard_csv: {
-        fileName: `${DEMO_TARGET_PREFIX}_ultimate_af3_full_report_dashboard.csv`,
+        fileName: `${ds.targetPrefix}_ultimate_af3_full_report_dashboard.csv`,
         contentType: 'text/csv; charset=utf-8',
       },
       fasta: {
-        fileName: `${DEMO_TARGET_PREFIX}_top_dreamteam_for_synthesis.fasta`,
+        fileName: `${ds.targetPrefix}_top_dreamteam_for_synthesis.fasta`,
         contentType: 'text/plain; charset=utf-8',
       },
     };
@@ -1463,12 +2376,13 @@ app.get('/api/demo/download/:type', (req, res) => {
     if (!entry) {
       return res.status(400).send('不支持的示例下载类型');
     }
-    const buf = readConfinedFile(DEMO_TARGET_DIR, entry.fileName);
+    const buf = readConfinedFile(ds.dir, entry.fileName);
     if (!buf) {
       return res.status(404).send('示例文件不存在');
     }
     res.setHeader('Content-Disposition', `attachment; filename="${entry.fileName}"`);
     res.setHeader('Content-Type', entry.contentType);
+    res.setHeader('Content-Length', String(buf.length));
     res.setHeader('Cache-Control', 'no-store');
     res.send(buf);
   } catch (error: any) {

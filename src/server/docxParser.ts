@@ -1,4 +1,39 @@
+import crypto from 'crypto';
 import JSZip from 'jszip';
+
+interface CachedWordMedia {
+  buffer: Buffer;
+  mime: string;
+}
+
+const MAX_WORD_MEDIA_CACHE = 120;
+const wordMediaCache = new Map<string, CachedWordMedia>();
+
+function putWordMediaAsset(buffer: Buffer, mime: string): string {
+  const key = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 24);
+  if (wordMediaCache.has(key)) {
+    // Refresh LRU order
+    const existing = wordMediaCache.get(key)!;
+    wordMediaCache.delete(key);
+    wordMediaCache.set(key, existing);
+    return key;
+  }
+  if (wordMediaCache.size >= MAX_WORD_MEDIA_CACHE) {
+    const oldestKey = wordMediaCache.keys().next().value;
+    if (oldestKey) wordMediaCache.delete(oldestKey);
+  }
+  wordMediaCache.set(key, { buffer, mime });
+  return key;
+}
+
+export function getWordMediaAsset(key: string): CachedWordMedia | undefined {
+  if (!/^[a-f0-9]{16,32}$/.test(key)) return undefined;
+  const hit = wordMediaCache.get(key);
+  if (!hit) return undefined;
+  wordMediaCache.delete(key);
+  wordMediaCache.set(key, hit);
+  return hit;
+}
 
 export interface DocxRun {
   text: string;
@@ -13,7 +48,7 @@ export interface DocxRun {
 export interface DocxParagraphBlock {
   type: 'paragraph';
   id?: string;
-  headingLevel?: 1 | 2 | 3;
+  headingLevel?: 0 | 1 | 2 | 3 | 4;
   align?: 'left' | 'center' | 'right';
   isCodeLike?: boolean;
   runs: DocxRun[];
@@ -43,11 +78,12 @@ export type DocxBlock = DocxParagraphBlock | DocxImageBlock | DocxTableBlock;
 export interface DocxOutlineItem {
   id: string;
   title: string;
-  level: 1 | 2 | 3;
+  level: 0 | 1 | 2 | 3;
 }
 
 export interface WordPreviewDocument {
   fileName: string;
+  fileSizeBytes?: number;
   outline: DocxOutlineItem[];
   blocks: DocxBlock[];
   stats: {
@@ -245,14 +281,14 @@ function parseRunsFromParagraph(
 ): {
   runs: DocxRun[];
   imageEmbeds: string[];
-  headingLevel?: 1 | 2 | 3;
+  headingLevel?: 0 | 1 | 2 | 3 | 4;
   align?: 'left' | 'center' | 'right';
 } {
   const runs: DocxRun[] = [];
   const imageEmbeds: string[] = [];
 
   // Paragraph properties
-  let headingLevel: 1 | 2 | 3 | undefined;
+  let headingLevel: 0 | 1 | 2 | 3 | 4 | undefined;
   let align: 'left' | 'center' | 'right' | undefined;
   const pPrMatch = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/);
   if (pPrMatch) {
@@ -260,9 +296,11 @@ function parseRunsFromParagraph(
     const styleMatch = pPr.match(/<w:pStyle\b[^>]*\/>/);
     if (styleMatch) {
       const styleVal = (getAttr(styleMatch[0], 'w:val') || '').toLowerCase();
-      if (styleVal.includes('title') || styleVal === 'heading1' || styleVal === '1') headingLevel = 1;
+      if (styleVal.includes('title')) headingLevel = 0;
+      else if (styleVal === 'heading1' || styleVal === '1') headingLevel = 1;
       else if (styleVal === 'heading2' || styleVal === '2') headingLevel = 2;
       else if (styleVal === 'heading3' || styleVal === '3') headingLevel = 3;
+      else if (styleVal === 'heading4' || styleVal === '4') headingLevel = 4;
     }
     const jcMatch = pPr.match(/<w:jc\b[^>]*\/>/);
     if (jcMatch) {
@@ -465,8 +503,9 @@ export async function parseDocxBuffer(
       else if (lower.endsWith('.webp')) mime = 'image/webp';
       else continue;
 
-      const b64 = await mediaFile.async('base64');
-      relImageMap.set(id, `data:${mime};base64,${b64}`);
+      const imgBuf = await mediaFile.async('nodebuffer');
+      const mediaKey = putWordMediaAsset(imgBuf, mime);
+      relImageMap.set(id, `/api/word-media/${mediaKey}`);
     }
   }
 
@@ -506,18 +545,36 @@ export async function parseDocxBuffer(
     const plainText = parsed.runs.map((r) => r.text).join('').trim();
     if (!plainText) continue;
 
-    // Heuristic heading detection if script 18 used styled bold paragraphs without Heading1..3
+    // Heuristic heading detection if script 18 used styled bold paragraphs without Heading1..4
     let level = parsed.headingLevel;
-    if (!level) {
-      const firstRun = parsed.runs[0];
-      const maxPt = Math.max(...parsed.runs.map((r) => r.fontSizePt || 0));
-      if (firstRun?.bold && maxPt >= 16) {
+    const firstRun = parsed.runs[0];
+    const maxPt = Math.max(0, ...parsed.runs.map((r) => r.fontSizePt || 0));
+
+    if (level === 1 && maxPt >= 18 && parsed.align === 'center') {
+      level = 0;
+    } else if (level === undefined) {
+      if (firstRun?.bold && maxPt >= 18) {
+        level = 0;
+      } else if (
+        firstRun?.bold &&
+        (maxPt >= 14 || /^[一二三四五六七八九十]+、/.test(plainText))
+      ) {
         level = 1;
       } else if (
         firstRun?.bold &&
-        (maxPt >= 13 || /^\d+\.\s+/.test(plainText) || /^Variant\s+\d+/i.test(plainText))
+        (maxPt >= 12 || /^\d+\.\s+/.test(plainText))
       ) {
         level = 2;
+      } else if (
+        firstRun?.bold &&
+        (/^(变体\s*\d+|人源基线|Variant\s+\d+|Baseline)\s*[:：]/i.test(plainText))
+      ) {
+        level = 3;
+      } else if (
+        /^\[(VH|VL|VHH)\s+Chain\b/i.test(plainText) ||
+        /^>[A-Za-z0-9_.-]+/.test(plainText)
+      ) {
+        level = 4;
       }
     }
 
@@ -527,7 +584,7 @@ export async function parseDocxBuffer(
       plainText.includes(' | ');
 
     let id: string | undefined;
-    if (level) {
+    if (level === 0 || level === 1 || level === 2 || level === 3) {
       headingCounter += 1;
       id = `docx-sec-${headingCounter}`;
       outline.push({
@@ -550,6 +607,7 @@ export async function parseDocxBuffer(
 
   return {
     fileName,
+    fileSizeBytes: buffer.length,
     outline,
     blocks,
     stats: {

@@ -13,10 +13,9 @@ import PipelineSubmit from './components/PipelineSubmit';
 import TasksMonitor from './components/TasksMonitor';
 import ResultsDashboard from './components/ResultsDashboard';
 import SettingsPanel from './components/SettingsPanel';
-import HelpPage from './components/HelpPage';
+import HelpPage, { HelpSectionId } from './components/HelpPage';
 
 type NavTab = 'submit' | 'tasks' | 'results' | 'settings' | 'help';
-type HelpSectionId = 'quickstart' | 'cdr' | 'parameters' | 'curation' | 'changelog';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('submit');
@@ -94,14 +93,22 @@ export default function App() {
 
       setSshConnected(true);
       setSshHostInfo(`${settings.sshUser}@${data.hostname || settings.sshHost}`);
+      const transportLabel =
+        data.sftpSupported === true
+          ? '传输通道: SFTP 优先模式'
+          : '传输通道: 堡垒机不支持 SFTP，已自动切换为分块 Base64 校验模式';
       const notes: string[] = [];
       if (data.scriptDirExists === false) notes.push('Remote 01–18 script directory not found (check SCRIPT_DIR)');
       if (data.slurmAvailable === false) notes.push('squeue command not detected on login node');
 
       if (notes.length > 0) {
-        toast.warning(`Connected to ${data.hostname || settings.sshHost} with notices: ${notes.join('; ')}`);
+        toast.warning(
+          `Connected to ${data.hostname || settings.sshHost} (${transportLabel}) · Notice: ${notes.join('; ')}`
+        );
       } else {
-        toast.success(`Connected to ${data.hostname || settings.sshHost} (script library & Slurm verified).`);
+        toast.success(
+          `Connected to ${data.hostname || settings.sshHost} (script library & Slurm verified · ${transportLabel}).`
+        );
       }
       return true;
     } catch (err: any) {
@@ -127,7 +134,7 @@ export default function App() {
     setHelpSection(section);
     setActiveTab('help');
     window.setTimeout(() => {
-      const el = document.getElementById(`help-section-${section}`);
+      const el = document.getElementById(`help-${section}`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
@@ -151,16 +158,22 @@ export default function App() {
       {/* Strict 3-Zone Luminous Bio-Tech Top Bar */}
       <header className="sticky top-0 z-30 h-15 bg-white/88 backdrop-blur-xl border-b border-slate-200/85 shadow-[0_1px_16px_-6px_rgba(37,99,235,0.1)]">
         <div className="max-w-[1440px] mx-auto h-full px-6 flex items-center justify-between gap-8">
-          {/* Zone 1: Brand Wordmark (Single clean element) */}
+          {/* Zone 1: Brand Wordmark with bottom-right version */}
           <button
             type="button"
             onClick={() => setActiveTab('submit')}
-            className="text-[17px] font-extrabold tracking-tight text-slate-950 whitespace-nowrap shrink-0 cursor-pointer"
+            title={`${APP_NAME} ${APP_VERSION} · Build ${APP_BUILD_DATE}`}
+            className="inline-flex items-baseline gap-1.5 text-[17px] font-extrabold tracking-tight text-slate-950 whitespace-nowrap shrink-0 cursor-pointer"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            AbHumanize{' '}
-            <span className="bg-gradient-to-r from-blue-600 to-cyan-500 bg-clip-text text-transparent">
-              Studio
+            <span>
+              AbHumanize{' '}
+              <span className="bg-gradient-to-r from-blue-600 to-cyan-500 bg-clip-text text-transparent">
+                Studio
+              </span>
+            </span>
+            <span className="text-[10.5px] font-mono font-semibold text-slate-400 tracking-normal translate-y-[2px]">
+              {APP_VERSION}
             </span>
           </button>
 
@@ -227,6 +240,7 @@ export default function App() {
                 setActiveTab('tasks');
               }}
               onGoToSettings={() => setActiveTab('settings')}
+              onOpenHelp={openHelpSection}
             />
           )}
 
@@ -242,6 +256,7 @@ export default function App() {
                 setActiveTab('results');
               }}
               onGoToSettings={() => setActiveTab('settings')}
+              onOpenHelp={openHelpSection}
             />
           )}
 
@@ -250,6 +265,7 @@ export default function App() {
               settings={settings}
               remoteContext={remoteResultCtx}
               onClearRemoteContext={() => setRemoteResultCtx(null)}
+              onOpenHelp={(sec) => openHelpSection(sec)}
             />
           )}
 
@@ -261,6 +277,7 @@ export default function App() {
               onChange={handleUpdateSettings}
               onConnect={handleConnect}
               onDisconnect={handleDisconnect}
+              onOpenHelp={openHelpSection}
             />
           )}
 
@@ -269,40 +286,6 @@ export default function App() {
           )}
         </motion.div>
       </main>
-
-      {/* Quiet Version & Documentation Footer */}
-      <footer className="border-t border-slate-200/85 bg-white/85 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 font-mono">
-          <span>
-            {APP_NAME} {APP_VERSION} · Build {APP_BUILD_DATE}
-          </span>
-          <div className="flex items-center gap-3 font-sans font-medium">
-            <button
-              type="button"
-              onClick={() => openHelpSection('quickstart')}
-              className="hover:text-blue-700 cursor-pointer transition-colors"
-            >
-              Documentation
-            </button>
-            <span className="text-slate-300">·</span>
-            <button
-              type="button"
-              onClick={() => openHelpSection('cdr')}
-              className="hover:text-blue-700 cursor-pointer transition-colors"
-            >
-              CDR Architecture
-            </button>
-            <span className="text-slate-300">·</span>
-            <button
-              type="button"
-              onClick={() => openHelpSection('changelog')}
-              className="hover:text-blue-700 cursor-pointer transition-colors"
-            >
-              Release Notes
-            </button>
-          </div>
-        </div>
-      </footer>
     </div>
   );
 }

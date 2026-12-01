@@ -19,6 +19,7 @@ export interface KabschResult {
   cdrCaRmsd: number | null;
   matchedFrameworkAtoms: number;
   perCdrCaRmsd: Array<{ chain: 'VH' | 'VL'; name: string; rmsd: number }>;
+  perResidueCaShift: Record<string, number>; // key: "A:72" -> Euclidean C-alpha shift (Å)
 }
 
 type Vec3 = [number, number, number];
@@ -419,6 +420,17 @@ export function superposeCandidateOntoParental(
     }
   }
 
+  const perResidueCaShift: Record<string, number> = {};
+  for (const [key, pAtom] of parCa.entries()) {
+    const cAtom = candCa.get(key);
+    if (!cAtom) continue;
+    const rot = mat3VecMul(R, cAtom.coord);
+    const dx = rot[0] + t[0] - pAtom.coord[0];
+    const dy = rot[1] + t[1] - pAtom.coord[1];
+    const dz = rot[2] + t[2] - pAtom.coord[2];
+    perResidueCaShift[key] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
   return {
     alignedCandidatePdb,
     frameworkCaRmsd,
@@ -426,5 +438,6 @@ export function superposeCandidateOntoParental(
     cdrCaRmsd,
     matchedFrameworkAtoms: fitPairs.length,
     perCdrCaRmsd,
+    perResidueCaShift,
   };
 }

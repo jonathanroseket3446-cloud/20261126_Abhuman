@@ -586,9 +586,20 @@ export function parseResultsCsvWithMeta(csvText: string): {
       const digits = rawNo.match(/\d+/);
       const cleanNo = digits ? digits[0].padStart(9, '0') : rawNo;
       const name = String(row.Name || '').trim();
-      const isParental = name.endsWith('Parental_Murine');
-      const isHumBase = name.endsWith('VH_Humanized_Original_VL_Humanized_Original');
+      const bucketLower = String(row.Bucket || '').trim().toLowerCase();
       const mutCountVal = toNum(row.Mut_Count);
+      const isParental =
+        cleanNo === '000000001' ||
+        name.endsWith('_Parental_Murine') ||
+        name === 'Parental_Murine';
+      const isHumBase =
+        !isParental &&
+        (cleanNo === '000000002' ||
+          name.endsWith('_VH_Humanized_Original_VL_Humanized_Original') ||
+          name === 'Humanized_Original' ||
+          (bucketLower === 'baseline' &&
+            (mutCountVal === null || mutCountVal === 0) &&
+            name.endsWith('Humanized_Original')));
 
       return {
         Mut_No: row.Mut_No,
@@ -619,11 +630,16 @@ export function parseResultsCsvWithMeta(csvText: string): {
         VL_Glyco_Count: toNum(row.VL_Glyco_Count),
         VL_Glyco_Sites: String(row.VL_Glyco_Sites || '').trim(),
 
-        AF3_DockQ: toNum(row.AF3_DockQ ?? row.DockQ),
-        AF3_total_CDR_RMSD: toNum(row.AF3_total_CDR_RMSD ?? row.total_CDR_RMSD),
-        AF3_pLDDT: toNum(row.AF3_pLDDT ?? row.plddt),
+        // Strict Stage 3 Authoritative AlphaFold3 structural metrics (AF3_* columns only — never Stage 2 bare fallbacks)
+        AF3_DockQ: toNum(row.AF3_DockQ),
+        AF3_total_CDR_RMSD: toNum(row.AF3_total_CDR_RMSD),
+        AF3_total_CDR_CA_RMSD: toNum(row.AF3_total_CDR_CA_RMSD),
+        AF3_pLDDT: toNum(row.AF3_pLDDT),
         AF3_pTM: toNum(row.AF3_pTM),
         AF3_ipTM: toNum(row.AF3_ipTM),
+        AF3_iRMSD: toNum(row.AF3_iRMSD),
+        AF3_LRMSD: toNum(row.AF3_LRMSD),
+        AF3_fnat: toNum(row.AF3_fnat),
 
         ProGen2_VH_PPL: toNum(row.ProGen2_VH_PPL),
         ProGen2_VL_PPL: toNum(row.ProGen2_VL_PPL),
@@ -647,23 +663,21 @@ export function parseResultsCsvWithMeta(csvText: string): {
         OASis_Percentile: toPct(row['OASis Percentile']),
         OASis_Identity: toPct(row['OASis Identity']),
 
-        AF3_VH_CDR1_RMSD: toNum(row.AF3_VH_CDR1_RMSD ?? row.VH_CDR1_RMSD),
-        AF3_VH_CDR2_RMSD: toNum(row.AF3_VH_CDR2_RMSD ?? row.VH_CDR2_RMSD),
-        AF3_VH_CDR3_RMSD: toNum(row.AF3_VH_CDR3_RMSD ?? row.VH_CDR3_RMSD),
-        AF3_VL_CDR1_RMSD: toNum(row.AF3_VL_CDR1_RMSD ?? row.VL_CDR1_RMSD),
-        AF3_VL_CDR2_RMSD: toNum(row.AF3_VL_CDR2_RMSD ?? row.VL_CDR2_RMSD),
-        AF3_VL_CDR3_RMSD: toNum(row.AF3_VL_CDR3_RMSD ?? row.VL_CDR3_RMSD),
-        AF3_VH_CDR1_CA_RMSD: toNum(row.AF3_VH_CDR1_CA_RMSD ?? row.VH_CDR1_CA_RMSD),
-        AF3_VH_CDR2_CA_RMSD: toNum(row.AF3_VH_CDR2_CA_RMSD ?? row.VH_CDR2_CA_RMSD),
-        AF3_VH_CDR3_CA_RMSD: toNum(row.AF3_VH_CDR3_CA_RMSD ?? row.VH_CDR3_CA_RMSD),
-        AF3_VL_CDR1_CA_RMSD: toNum(row.AF3_VL_CDR1_CA_RMSD ?? row.VL_CDR1_CA_RMSD),
-        AF3_VL_CDR2_CA_RMSD: toNum(row.AF3_VL_CDR2_CA_RMSD ?? row.VL_CDR2_CA_RMSD),
-        AF3_VL_CDR3_CA_RMSD: toNum(row.AF3_VL_CDR3_CA_RMSD ?? row.VL_CDR3_CA_RMSD),
+        AF3_VH_CDR1_RMSD: toNum(row.AF3_VH_CDR1_RMSD),
+        AF3_VH_CDR2_RMSD: toNum(row.AF3_VH_CDR2_RMSD),
+        AF3_VH_CDR3_RMSD: toNum(row.AF3_VH_CDR3_RMSD),
+        AF3_VL_CDR1_RMSD: toNum(row.AF3_VL_CDR1_RMSD),
+        AF3_VL_CDR2_RMSD: toNum(row.AF3_VL_CDR2_RMSD),
+        AF3_VL_CDR3_RMSD: toNum(row.AF3_VL_CDR3_RMSD),
+        AF3_VH_CDR1_CA_RMSD: toNum(row.AF3_VH_CDR1_CA_RMSD),
+        AF3_VH_CDR2_CA_RMSD: toNum(row.AF3_VH_CDR2_CA_RMSD),
+        AF3_VH_CDR3_CA_RMSD: toNum(row.AF3_VH_CDR3_CA_RMSD),
+        AF3_VL_CDR1_CA_RMSD: toNum(row.AF3_VL_CDR1_CA_RMSD),
+        AF3_VL_CDR2_CA_RMSD: toNum(row.AF3_VL_CDR2_CA_RMSD),
+        AF3_VL_CDR3_CA_RMSD: toNum(row.AF3_VL_CDR3_CA_RMSD),
 
         AF3_template: String(row.AF3_template || '').trim() || undefined,
         AF3_predict: String(row.AF3_predict || '').trim() || undefined,
-        template: String(row.template || '').trim() || undefined,
-        predict: String(row.predict || '').trim() || undefined,
 
         isBaseline: isParental || isHumBase,
         baselineType: isParental ? 'Parental_Murine' : isHumBase ? 'Humanized_Original' : undefined,
@@ -680,17 +694,19 @@ export function parseResultsCsv(csvText: string): CandidateRow[] {
 
 /**
  * Extracts exact back-mutation sites comparing candidate VH/VL sequences against Humanized_Original
- * (or falls back to parsing mutation tokens from candidate Name if baseline is absent).
+ * and attaches the corresponding 0001 Parental residue for 3D atomic sidechain comparison.
  */
 export function extractBackMutations(
   row: CandidateRow,
-  humanizedBaseline: CandidateRow | null
+  humanizedBaseline: CandidateRow | null,
+  parentalBaseline?: CandidateRow | null
 ): Array<{
   chain: 'VH' | 'VL';
   pdbChain: 'A' | 'B';
   pos: number;
   humAA: string;
   mutAA: string;
+  parentalAA?: string;
   label: string;
   fullLabel: string;
 }> {
@@ -702,6 +718,7 @@ export function extractBackMutations(
     pos: number;
     humAA: string;
     mutAA: string;
+    parentalAA?: string;
     label: string;
     fullLabel: string;
   }> = [];
@@ -717,6 +734,7 @@ export function extractBackMutations(
             pos: i + 1,
             humAA: humanizedBaseline.VH[i],
             mutAA: row.VH[i],
+            parentalAA: parentalBaseline?.VH?.[i] || row.VH[i],
             label,
             fullLabel: `VH:${label}`,
           });
@@ -733,6 +751,7 @@ export function extractBackMutations(
             pos: i + 1,
             humAA: humanizedBaseline.VL[i],
             mutAA: row.VL[i],
+            parentalAA: parentalBaseline?.VL?.[i] || row.VL[i],
             label,
             fullLabel: `VL:${label}`,
           });
@@ -749,12 +768,14 @@ export function extractBackMutations(
     for (const tok of tokens) {
       const m = tok.match(/^([A-Z])(\d+)([A-Z])$/);
       if (m) {
+        const pos = parseInt(m[2], 10);
         sites.push({
           chain: 'VH',
           pdbChain: 'A',
-          pos: parseInt(m[2], 10),
+          pos,
           humAA: m[1],
           mutAA: m[3],
+          parentalAA: parentalBaseline?.VH?.[pos - 1] || m[3],
           label: tok,
           fullLabel: `VH:${tok}`,
         });
@@ -767,12 +788,14 @@ export function extractBackMutations(
     for (const tok of tokens) {
       const m = tok.match(/^([A-Z])(\d+)([A-Z])$/);
       if (m) {
+        const pos = parseInt(m[2], 10);
         sites.push({
           chain: 'VL',
           pdbChain: 'B',
-          pos: parseInt(m[2], 10),
+          pos,
           humAA: m[1],
           mutAA: m[3],
+          parentalAA: parentalBaseline?.VL?.[pos - 1] || m[3],
           label: tok,
           fullLabel: `VL:${tok}`,
         });
@@ -780,6 +803,72 @@ export function extractBackMutations(
     }
   }
 
+  return sites;
+}
+
+/**
+ * Extracts all framework/sequence difference sites between 0001 Parental and 0002 Humanized Original
+ * so that 3D inspection of 0001 or 0002 still renders atomic amino acid sidechains.
+ */
+export function extractParentalDiffSites(
+  parentalBaseline: CandidateRow | null,
+  humanizedBaseline: CandidateRow | null
+): Array<{
+  chain: 'VH' | 'VL';
+  pdbChain: 'A' | 'B';
+  pos: number;
+  humAA: string;
+  mutAA: string;
+  parentalAA: string;
+  label: string;
+  fullLabel: string;
+}> {
+  if (!parentalBaseline || !humanizedBaseline) return [];
+  const sites: Array<{
+    chain: 'VH' | 'VL';
+    pdbChain: 'A' | 'B';
+    pos: number;
+    humAA: string;
+    mutAA: string;
+    parentalAA: string;
+    label: string;
+    fullLabel: string;
+  }> = [];
+
+  if (parentalBaseline.VH && humanizedBaseline.VH && parentalBaseline.VH.length === humanizedBaseline.VH.length) {
+    for (let i = 0; i < parentalBaseline.VH.length; i += 1) {
+      if (parentalBaseline.VH[i] !== humanizedBaseline.VH[i]) {
+        const label = `${parentalBaseline.VH[i]}${i + 1}${humanizedBaseline.VH[i]}`;
+        sites.push({
+          chain: 'VH',
+          pdbChain: 'A',
+          pos: i + 1,
+          humAA: humanizedBaseline.VH[i],
+          mutAA: humanizedBaseline.VH[i],
+          parentalAA: parentalBaseline.VH[i],
+          label,
+          fullLabel: `VH:${label}`,
+        });
+      }
+    }
+  }
+  if (parentalBaseline.VL && humanizedBaseline.VL && parentalBaseline.VL.length === humanizedBaseline.VL.length) {
+    for (let i = 0; i < parentalBaseline.VL.length; i += 1) {
+      if (parentalBaseline.VL[i] !== humanizedBaseline.VL[i]) {
+        const label = `${parentalBaseline.VL[i]}${i + 1}${humanizedBaseline.VL[i]}`;
+        sites.push({
+          chain: 'VL',
+          pdbChain: 'B',
+          pos: i + 1,
+          humAA: humanizedBaseline.VL[i],
+          mutAA: humanizedBaseline.VL[i],
+          parentalAA: parentalBaseline.VL[i],
+          label,
+          fullLabel: `VL:${label}`,
+        });
+      }
+    }
+  }
   return sites;
 }
 
